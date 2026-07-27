@@ -400,23 +400,15 @@ fn send_event<W: Write>(out: &mut W, event: &str, body: Value) -> io::Result<()>
     proto::write(out, &proto::event(event, body))
 }
 
-/// Replay the current record's text into the Debug Console.
+/// Most output replayed at once when rebuilding the console after a rewind.
+const CONSOLE_REPLAY_CAP: usize = 500;
+
+/// One record's text as a DAP `output` event. `source`/`line` make the console
+/// line clickable back to the code.
 ///
-/// This is what the program printed, so it belongs in the console the way a live
-/// debuggee's output would — and it's the only place a multi-line message (a
-/// rendered board, a pretty-printed struct) renders with its line breaks intact:
-/// stack frame names and variable values are single-line in the UI.
-///
-/// `source`/`line` make each console line clickable back to the code.
-/// (Adapter *diagnostics* still never come here — those go to stderr; writing
-/// them to the protocol stream is what once desynced the client.)
-fn send_current_output<W: Write>(out: &mut W, state: &Option<State>) -> io::Result<()> {
-    let Some(s) = state.as_ref() else {
-        return Ok(());
-    };
-    let Some(ev) = s.current() else {
-        return Ok(());
-    };
+/// (Adapter *diagnostics* never come here — those go to stderr; writing them to
+/// the protocol stream is what once desynced the client.)
+fn emit_record<W: Write>(out: &mut W, s: &State, ev: &EventRow) -> io::Result<()> {
     let category = match ev.level.as_str() {
         "PRINT" => "stdout",
         "ERROR" | "WARN" => "stderr",
@@ -439,6 +431,55 @@ fn send_current_output<W: Write>(out: &mut W, state: &Option<State>) -> io::Resu
         }
     }
     send_event(out, "output", body)
+}
+
+fn emit_range<W: Write>(out: &mut W, s: &State, from: usize, to: usize) -> io::Result<()> {
+    for i in from..=to.min(s.events.len().saturating_sub(1)) {
+        if let Some(ev) = s.events.get(i) {
+            emit_record(out, s, ev)?;
+        }
+    }
+    Ok(())
+}
+
+/// Keep the console showing what the program had printed *at the current point*,
+/// rather than a history of where the user has been.
+///
+/// Moving forward is easy: emit the records just passed over, exactly as a live
+/// program would have printed them (so continuing over fifty records prints all
+/// fifty, not just the one landed on). Moving backward has to *remove* output,
+/// which DAP cannot express — `output` is append-only and there is no clear. So
+/// the adapter asks the client to reset the console (`traceConsoleReset`) and
+/// replays the run up to the new position when the client asks for it. A client
+/// that ignores the event simply keeps the stale text; nothing duplicates.
+fn sync_console<W: Write>(
+    out: &mut W,
+    state: &Option<State>,
+    emitted: &mut Option<usize>,
+) -> io::Result<()> {
+    let Some(s) = state.as_ref() else {
+        return Ok(());
+    };
+    if s.events.is_empty() {
+        return Ok(());
+    }
+    let cur = s.idx;
+    match *emitted {
+        None => {
+            emit_range(out, s, 0, cur)?;
+            *emitted = Some(cur);
+        }
+        Some(prev) if cur > prev => {
+            emit_range(out, s, prev + 1, cur)?;
+            *emitted = Some(cur);
+        }
+        Some(prev) if cur < prev => {
+            *emitted = Some(cur);
+            send_event(out, "traceConsoleReset", json!({ "eventIndex": cur }))?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn send_stopped<W: Write>(out: &mut W, reason: &str) -> io::Result<()> {
@@ -493,6 +534,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut stdout = io::stdout();
     let mut state: Option<State> = None;
     let mut stopped_once: bool = false;
+    // Highest record index whose text the console already shows.
+    let mut emitted_upto: Option<usize> = None;
     let log_enabled = std::env::var("TRACE_DAP_LOG").is_ok();
     if let Ok(path) = std::env::var("TRACE_DAP_LOG_FILE") {
         if !path.is_empty() {
@@ -668,7 +711,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 // Now pause immediately so UI can display frames/variables
                 if !stopped_once {
-                    send_current_output(&mut stdout, &state)?;
+                    sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped(&mut stdout, "entry")?;
                     stopped_once = true;
                 }
@@ -863,7 +906,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                          // Immediately report stopped so client can query stack/vars,
                                          // even if configurationDone hasn't been seen yet.
                                          if !stopped_once {
-                                             send_current_output(&mut stdout, &state)?;
+                                             sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped(&mut stdout, "entry")?;
                                              stopped_once = true;
                                          }
@@ -945,13 +988,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 // recording, and you can step back out of it. Park on the last
                 // event and stay live — the user ends the session with Stop.
                 if stop.is_some() {
-                    send_current_output(&mut stdout, &state)?;
+                    sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped(&mut stdout, "breakpoint")?;
                 } else {
                     if let Some(s) = state.as_mut() {
                         s.goto_end();
                     }
-                    send_current_output(&mut stdout, &state)?;
+                    sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
             }
@@ -960,10 +1003,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 send_response(&mut stdout, req.seq, "next", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("next ok={}", ok));
                 if ok {
-                    send_current_output(&mut stdout, &state)?;
+                    sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped(&mut stdout, "step")?;
                 } else {
-                    send_current_output(&mut stdout, &state)?;
+                    sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
             }
@@ -975,7 +1018,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let ok = state.as_mut().map(|s| s.step_back()).unwrap_or(false);
                 send_response(&mut stdout, req.seq, "stepBack", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepBack ok={}", ok));
-                send_current_output(&mut stdout, &state)?;
+                sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped(&mut stdout, "step")?;
             }
             "reverseContinue" => {
@@ -995,7 +1038,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     log_enabled,
                     &format!("reverseContinue stop_at={:?}", stop),
                 );
-                send_current_output(&mut stdout, &state)?;
+                sync_console(&mut stdout, &state, &mut emitted_upto)?;
                 send_stopped(
                     &mut stdout,
                     if stop.is_some() { "breakpoint" } else { "step" },
@@ -1006,10 +1049,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 send_response(&mut stdout, req.seq, "stepIn", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepIn ok={}", ok));
                 if ok {
-                    send_current_output(&mut stdout, &state)?;
+                    sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped(&mut stdout, "step")?;
                 } else {
-                    send_current_output(&mut stdout, &state)?;
+                    sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
             }
@@ -1018,12 +1061,33 @@ fn main() -> Result<(), Box<dyn Error>> {
                 send_response(&mut stdout, req.seq, "stepOut", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepOut ok={}", ok));
                 if ok {
-                    send_current_output(&mut stdout, &state)?;
+                    sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped(&mut stdout, "step")?;
                 } else {
-                    send_current_output(&mut stdout, &state)?;
+                    sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
+            }
+            // Rebuild the console after a rewind: the client clears it, then asks
+            // for the run up to the current position (capped, newest last).
+            "traceReplayOutput" => {
+                if let Some(s) = state.as_ref() {
+                    let cur = s.idx;
+                    let start = cur.saturating_sub(CONSOLE_REPLAY_CAP);
+                    if start > 0 {
+                        send_event(
+                            &mut stdout,
+                            "output",
+                            json!({
+                                "category": "console",
+                                "output": format!("… {start} earlier records omitted\n"),
+                            }),
+                        )?;
+                    }
+                    emit_range(&mut stdout, s, start, cur)?;
+                    emitted_upto = Some(cur);
+                }
+                send_response(&mut stdout, req.seq, "traceReplayOutput", true, None, None)?;
             }
             // Custom request (not part of DAP): jump to an event by id, so the
             // companion .log can drive the debugger — clicking a log line moves
@@ -1048,7 +1112,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &format!("traceGoto event_id={event_id:?} ok={ok}"),
                 );
                 if ok {
-                    send_current_output(&mut stdout, &state)?;
+                    sync_console(&mut stdout, &state, &mut emitted_upto)?;
                     send_stopped(&mut stdout, "goto")?;
                 }
             }

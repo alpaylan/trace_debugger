@@ -97,6 +97,32 @@ function activate(context) {
     vscode.debug.registerDebugAdapterDescriptorFactory('trace', factory)
   );
 
+  // The Debug Console should show what the program had printed *at the current
+  // point*, so stepping backwards has to remove output. DAP can't express that —
+  // `output` is append-only and there is no clear — so the adapter asks us to
+  // reset, and we replay from here. Clearing first (and awaiting it) keeps the
+  // replayed records from being wiped by a late clear.
+  context.subscriptions.push(
+    vscode.debug.registerDebugAdapterTrackerFactory('trace', {
+      createDebugAdapterTracker(session) {
+        return {
+          onDidSendMessage: async (m) => {
+            if (m && m.type === 'event' && m.event === 'traceConsoleReset') {
+              try {
+                await vscode.commands.executeCommand(
+                  'workbench.debug.panel.action.clearReplAction'
+                );
+                await session.customRequest('traceReplayOutput', {});
+              } catch {
+                /* console just keeps its previous text */
+              }
+            }
+          },
+        };
+      },
+    })
+  );
+
   // Editor features for the companion trace.log.
   logview.activate(context);
 }

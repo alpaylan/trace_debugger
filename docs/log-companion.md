@@ -86,3 +86,20 @@ per-database).
 
 `trace.db` → `trace.log` (the database path with its extension replaced). Generated
 logs are gitignored.
+
+## The Debug Console
+
+While a session is live, each record's text is replayed into VS Code's Debug
+Console — `stdout`/`stderr` by level, with a clickable source link. This is where
+multi-line output renders with its line breaks intact, since stack frame names and
+variable values are single-line in the UI.
+
+The console shows what the program had printed **at the current point**, not a
+history of where you have been. Stepping forward emits the records just passed
+over (continuing over fifty prints all fifty, as a real run would); stepping
+backwards has to *remove* output, which DAP cannot express — `output` is
+append-only and there is no clear request. So the adapter emits a
+`traceConsoleReset` event, and the extension clears the console and asks for
+`traceReplayOutput`, which replays the run up to the new position (capped at the
+most recent 500 records). A client that ignores the event keeps its previous
+text rather than duplicating anything.
