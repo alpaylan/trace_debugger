@@ -233,6 +233,34 @@ impl State {
         }
     }
 
+    /// Reverse of `step_next` — the whole run is already recorded, so stepping
+    /// backwards is just moving the cursor. Returns false at the very start.
+    fn step_back(&mut self) -> bool {
+        if self.idx > 0 {
+            self.idx -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reverse of `continue_to_next_breakpoint`: scan backwards for the previous
+    /// event at a breakpoint. Only moves the cursor if one is found.
+    fn reverse_continue_to_breakpoint(&mut self) -> Option<usize> {
+        if self.breakpoints.is_empty() || self.idx == 0 {
+            return None;
+        }
+        let saved = self.idx;
+        for i in (0..self.idx).rev() {
+            self.idx = i;
+            if self.at_breakpoint() {
+                return Some(i);
+            }
+        }
+        self.idx = saved;
+        None
+    }
+
     fn step_in(&mut self) -> bool {
         if let Some(cur) = self.current() {
             let cur_ts = cur.ts_ns;
@@ -457,6 +485,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                     "supportsTerminateRequest": true,
                     "supportsInspectVariablesRequest": true,
                     "supportTerminateDebuggee": false,
+                    // The run is already recorded, so we can move the cursor in
+                    // either direction. This lights up VS Code's Step Back and
+                    // Reverse Continue buttons (DAP `stepBack`/`reverseContinue`).
+                    "supportsStepBack": true,
                 });
                 send_response(&mut stdout, req.seq, "initialize", true, None, Some(capabilities))?;
                 log_output(&mut stdout, log_enabled, "initialize: capabilities sent");
@@ -820,6 +852,38 @@ fn main() -> Result<(), Box<dyn Error>> {
                 } else {
                     send_event(&mut stdout, "terminated", json!({}))?;
                 }
+            }
+            // Reverse execution. The run is recorded, so these just walk the
+            // cursor backwards. Hitting the start is NOT the end of the session
+            // (unlike running off the end), so we stay put and report a stop
+            // rather than terminating — the user can still step forward again.
+            "stepBack" => {
+                let ok = state.as_mut().map(|s| s.step_back()).unwrap_or(false);
+                send_response(&mut stdout, req.seq, "stepBack", true, None, None)?;
+                log_output(&mut stdout, log_enabled, &format!("stepBack ok={}", ok));
+                send_stopped(&mut stdout, "step")?;
+            }
+            "reverseContinue" => {
+                let stop = state
+                    .as_mut()
+                    .and_then(|s| s.reverse_continue_to_breakpoint());
+                send_response(
+                    &mut stdout,
+                    req.seq,
+                    "reverseContinue",
+                    true,
+                    None,
+                    Some(json!({"allThreadsContinued": true})),
+                )?;
+                log_output(
+                    &mut stdout,
+                    log_enabled,
+                    &format!("reverseContinue stop_at={:?}", stop),
+                );
+                send_stopped(
+                    &mut stdout,
+                    if stop.is_some() { "breakpoint" } else { "step" },
+                )?;
             }
             "stepIn" => {
                 let ok = state.as_mut().map(|s| s.step_in()).unwrap_or(false);

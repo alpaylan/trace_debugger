@@ -79,6 +79,11 @@ The adapter supports:
   (innermost → root), reconstructed from each event's `span_id` → `parent_id` chain.
   Selecting a frame shows that span's fields and metadata (id, parent, duration).
 - next/stepIn/stepOut
+- **reverse execution** — `stepBack` and `reverseContinue` (DAP's
+  `supportsStepBack`), so VS Code shows Step Back and Reverse Continue in the
+  debug toolbar. The run is already recorded, so stepping backwards is just
+  moving the cursor; reaching the start leaves the session alive (unlike running
+  off the end) so you can step forward again.
 - setBreakpoints (by file:line; absolute and crate-relative paths both match)
 - continue (jumps to next matching breakpoint; terminates if none)
 

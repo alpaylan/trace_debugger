@@ -253,6 +253,44 @@ fn dap_session_conforms_to_schema_and_invariants() {
 
     // --- Stepping / continue-to-breakpoint ---------------------------------
     dap.request("next", json!({"threadId": 1}));
+
+    // --- Reverse execution (the point of a replay debugger) ----------------
+    assert_eq!(
+        init["body"]["supportsStepBack"], true,
+        "adapter must advertise supportsStepBack for VS Code to offer reverse stepping"
+    );
+    // Rewind to the start first, so the forward step below definitely moves.
+    for _ in 0..4 {
+        dap.request("stepBack", json!({"threadId": 1}));
+    }
+    let start = dap.request("stackTrace", json!({"threadId": 1}));
+    let start_line = start["body"]["stackFrames"][0]["line"].clone();
+
+    dap.request("next", json!({"threadId": 1}));
+    let stepped = dap.request("stackTrace", json!({"threadId": 1}));
+    assert_ne!(
+        stepped["body"]["stackFrames"][0]["line"], start_line,
+        "next should have moved off the first event"
+    );
+
+    dap.request("stepBack", json!({"threadId": 1}));
+    let back = dap.request("stackTrace", json!({"threadId": 1}));
+    assert_eq!(
+        back["body"]["stackFrames"][0]["line"], start_line,
+        "stepBack should undo the preceding step"
+    );
+
+    // Stepping back past the start must not end the session: unlike running off
+    // the end, the beginning is a place you can step forward from again.
+    for _ in 0..3 {
+        dap.request("stepBack", json!({"threadId": 1}));
+    }
+    assert!(
+        dap.request("threads", json!({}))["success"].as_bool().unwrap(),
+        "session must survive stepping back past the first event"
+    );
+    dap.request("reverseContinue", json!({"threadId": 1}));
+
     dap.request("continue", json!({"threadId": 1}));
     dap.request("disconnect", json!({}));
 
