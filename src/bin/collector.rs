@@ -107,9 +107,18 @@ fn writer_loop(db: &str, rx: Receiver<(u64, Msg)>) -> rusqlite::Result<()> {
     )?;
     let mut set_meta = conn.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)")?;
 
-    let mut next_global: i64 = 1;
+    // Seed the global span counter past whatever the database already holds.
+    // Restarting the daemon against an existing trace must not reuse ids: spans
+    // are written with INSERT OR REPLACE, so reusing them would overwrite the
+    // earlier run's spans while its events still referenced those ids.
+    let mut next_global: i64 = conn
+        .query_row("SELECT IFNULL(MAX(id), 0) + 1 FROM spans", [], |r| r.get(0))
+        .unwrap_or(1);
     let mut map: HashMap<(u64, i64), i64> = HashMap::new();
     let mut meta_written = false;
+    // Companion .log, written in lockstep with the events table.
+    let mut log = trace_debugger::LogWriter::open(db, &conn)
+        .map_err(|e| rusqlite::Error::InvalidPath(format!("log: {e}").into()))?;
 
     while let Ok((session, msg)) = rx.recv() {
         match msg {
@@ -141,9 +150,12 @@ fn writer_loop(db: &str, rx: Receiver<(u64, Msg)>) -> rusqlite::Result<()> {
             }
             Msg::Event { span, level, message, file, line, module, fields, ts } => {
                 let sgid = span.and_then(|s| map.get(&(session, s)).copied());
+                let fields_str = fields_json(&fields);
                 ins_event.execute(params![
-                    sgid, level, message, file, line, module, fields_json(&fields), ts
+                    sgid, level, message, file, line, module, fields_str, ts
                 ])?;
+                // Same event, same order, into the companion log.
+                let _ = log.append(ts, &level, file.as_deref(), line, &message, &fields_str);
             }
             Msg::Unknown => {}
         }

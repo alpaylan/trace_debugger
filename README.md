@@ -197,6 +197,17 @@ cargo run --bin server -- --db-path demo.db --static-dir web/dist   # web UI
 # or point the VS Code "Trace: Open …" launch config at demo.db
 ```
 
+## The companion `.log`
+
+Every writer emits a plain-text `trace.log` beside `trace.db`, in the same step, so
+the two never drift. The join is positional — **log line N is event id N** — which
+makes the log greppable and tailable (`tail -f trace.log`) while the database backs
+the structured views. See [`docs/log-companion.md`](docs/log-companion.md).
+
+```
+2026-07-22T12:04:33.441Z  WARN   examples/demo.rs:38  gateway declined  code=insufficient_funds
+```
+
 ## Multi-language support
 
 The DAP adapter and the server/web UI are language-agnostic — they read only the

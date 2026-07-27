@@ -34,6 +34,8 @@ struct Db {
     ids: HashMap<(String, String), i64>,
     next: i64,
     meta_written: bool,
+    /// Companion .log, written in lockstep with the events table.
+    log: trace_debugger::LogWriter,
 }
 
 impl Db {
@@ -183,8 +185,11 @@ async fn logs(State(db): State<Shared>, Json(body): Json<Value>) -> Json<Value> 
                 let ts = nanos(&rec["timeUnixNano"]);
                 let _ = db.conn.execute(
                     ins,
-                    params![span_id, level, message, file, line, Option::<String>::None, fields, ts],
+                    params![span_id, level, message, &file, line, Option::<String>::None, &fields, ts],
                 );
+                let _ = db
+                    .log
+                    .append(ts, &level, file.as_deref(), line, &message, &fields);
             }
         }
     }
@@ -198,7 +203,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     conn.pragma_update(None, "journal_mode", &"WAL")?;
     conn.pragma_update(None, "synchronous", &"NORMAL")?;
     conn.execute_batch(trace_debugger::SCHEMA_SQL)?;
-    let shared: Shared = Arc::new(Mutex::new(Db { conn, ids: HashMap::new(), next: 1, meta_written: false }));
+    // Seed past existing spans: restarting the bridge against an existing trace
+    // must not reuse ids, or INSERT OR REPLACE would overwrite the earlier run's
+    // spans while its logs still referenced those ids.
+    let next: i64 = conn
+        .query_row("SELECT IFNULL(MAX(id), 0) + 1 FROM spans", [], |r| r.get(0))
+        .unwrap_or(1);
+    let log = trace_debugger::LogWriter::open(&args.db, &conn)?;
+    let shared: Shared = Arc::new(Mutex::new(Db {
+        conn,
+        ids: HashMap::new(),
+        next,
+        meta_written: false,
+        log,
+    }));
 
     let app = Router::new()
         .route("/v1/traces", post(traces))

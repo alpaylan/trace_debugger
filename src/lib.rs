@@ -13,6 +13,8 @@ use tracing_subscriber::{Layer, layer::Context, layer::SubscriberExt, registry::
 pub enum TraceError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// Storage schema version this build produces and understands. See
@@ -34,6 +36,150 @@ pub fn read_meta(conn: &Connection, key: &str) -> Option<String> {
         |r| r.get::<_, String>(0),
     )
     .ok()
+}
+
+// ---------------------------------------------------------------------------
+// Companion .log file
+//
+// Every collector writes the trace database AND a plain-text `.log` beside it,
+// in the same step, so the two can never drift. The join between them is
+// positional: **line N of the log is event id N**. That single invariant is what
+// lets an editor treat the log as the document (go-to-source, colors, folding)
+// while the database backs the richer views (fields, spans, stepping).
+//
+// Keeping the invariant means a log line must never contain a newline, and the
+// log must be rebuilt from the database whenever it could be out of step.
+// ---------------------------------------------------------------------------
+
+/// The companion log path for a trace database (`trace.db` -> `trace.log`).
+pub fn log_path_for(db_path: &str) -> std::path::PathBuf {
+    std::path::Path::new(db_path).with_extension("log")
+}
+
+/// Collapse to a single line: the line<->id mapping breaks if a record's text
+/// spans lines.
+fn one_line(s: &str) -> String {
+    if s.contains('\n') || s.contains('\r') {
+        s.replace('\r', "\\r").replace('\n', "\\n")
+    } else {
+        s.to_string()
+    }
+}
+
+/// Render `fields_json` as `k=v` pairs (the `message` key duplicates the message).
+fn inline_fields(fields_json: &str) -> String {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(fields_json)
+    else {
+        return String::new();
+    };
+    map.iter()
+        .filter(|(k, _)| k.as_str() != "message")
+        .map(|(k, v)| {
+            let val = match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            format!("{k}={}", one_line(&val))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One event as a single log line, e.g.
+/// `2026-07-22T12:04:33.441Z  WARN   examples/demo.rs:38  gateway declined  code=insufficient_funds`
+///
+/// The `file:line` token is what an editor parses for go-to-source.
+pub fn format_log_line(
+    ts_ns: i64,
+    level: &str,
+    file: Option<&str>,
+    line: Option<i64>,
+    message: &str,
+    fields_json: &str,
+) -> String {
+    let ts = chrono::DateTime::<chrono::Utc>::from_timestamp(
+        ts_ns.div_euclid(1_000_000_000),
+        ts_ns.rem_euclid(1_000_000_000) as u32,
+    )
+    .map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+    .unwrap_or_else(|| "-".to_string());
+    let loc = match (file, line) {
+        (Some(f), Some(l)) => format!("{f}:{l}"),
+        (Some(f), None) => f.to_string(),
+        _ => "-".to_string(),
+    };
+    let mut s = format!("{ts}  {level:<5}  {loc}  {}", one_line(message));
+    let fields = inline_fields(fields_json);
+    if !fields.is_empty() {
+        s.push_str("  ");
+        s.push_str(&fields);
+    }
+    s
+}
+
+/// Appends one line per event to the companion `.log`, maintaining
+/// "line N == event id N".
+pub struct LogWriter {
+    out: std::io::BufWriter<std::fs::File>,
+}
+
+impl LogWriter {
+    /// Create the log for `db_path`, backfilled from the events already in
+    /// `conn`. Rebuilding (rather than appending blindly) is what keeps the
+    /// invariant true when a database is reopened across runs.
+    pub fn open(db_path: &str, conn: &Connection) -> Result<Self, TraceError> {
+        use std::io::Write as _;
+        let file = std::fs::File::create(log_path_for(db_path))?;
+        let mut out = std::io::BufWriter::new(file);
+        let mut stmt = conn.prepare(
+            "SELECT id, ts_ns, level, file, line, message, fields_json FROM events ORDER BY id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut expected: i64 = 1;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            // Ids are normally contiguous from 1; pad if a row ever went missing
+            // so later lines still land on their own id.
+            while expected < id {
+                writeln!(out)?;
+                expected += 1;
+            }
+            let ts: i64 = r.get(1)?;
+            let level: String = r.get(2)?;
+            let file: Option<String> = r.get(3)?;
+            let line: Option<i64> = r.get(4)?;
+            let message: String = r.get(5)?;
+            let fields: String = r.get(6)?;
+            writeln!(
+                out,
+                "{}",
+                format_log_line(ts, &level, file.as_deref(), line, &message, &fields)
+            )?;
+            expected = id + 1;
+        }
+        out.flush()?;
+        Ok(Self { out })
+    }
+
+    /// Append the line for the event just inserted. Flushed per line so the log
+    /// can be tailed live while the program runs.
+    pub fn append(
+        &mut self,
+        ts_ns: i64,
+        level: &str,
+        file: Option<&str>,
+        line: Option<i64>,
+        message: &str,
+        fields_json: &str,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+        writeln!(
+            self.out,
+            "{}",
+            format_log_line(ts_ns, level, file, line, message, fields_json)
+        )?;
+        self.out.flush()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,7 +228,7 @@ impl TraceLayer {
         let (tx, rx) = bounded::<Msg>(1024 * 8);
         let db_path = db_path.to_string();
         let handle = thread::spawn(move || -> Result<(), TraceError> {
-            let conn = Connection::open(db_path)?;
+            let conn = Connection::open(&db_path)?;
             conn.pragma_update(None, "journal_mode", &"WAL")?;
             conn.pragma_update(None, "synchronous", &"NORMAL")?;
             // Apply the shared, versioned schema (single source of truth).
@@ -110,6 +256,8 @@ impl TraceLayer {
                 "INSERT INTO events (span_id,level,message,file,line,module,fields_json,ts_ns)
                  VALUES(?,?,?,?,?,?,?,?)",
             )?;
+            // Companion .log, written in lockstep with the events table.
+            let mut log = LogWriter::open(&db_path, &conn)?;
 
             while let Ok(msg) = rx.recv() {
                 match msg {
@@ -148,16 +296,27 @@ impl TraceLayer {
                         fields,
                         ts_ns,
                     } => {
+                        let line_no = line.map(|x| x as i64);
+                        let fields_str = fields.to_string();
                         insert_event.execute(params![
                             span_id,
                             level,
                             message,
                             file,
-                            line.map(|x| x as i64),
+                            line_no,
                             module,
-                            fields.to_string(),
+                            fields_str,
                             ts_ns,
                         ])?;
+                        // Same event, same order, into the companion log.
+                        log.append(
+                            ts_ns,
+                            &level,
+                            file.as_deref(),
+                            line_no,
+                            &message,
+                            &fields_str,
+                        )?;
                     }
                 }
             }
