@@ -403,6 +403,28 @@ fn send_event<W: Write>(out: &mut W, event: &str, body: Value) -> io::Result<()>
 /// Most output replayed at once when rebuilding the console after a rewind.
 const CONSOLE_REPLAY_CAP: usize = 500;
 
+/// Tell the user something about the session itself (as opposed to replaying the
+/// program's output). Used at the ends of the recording: without a word there,
+/// pressing Step just does nothing visible, which reads as the session being
+/// stuck rather than finished.
+fn send_notice<W: Write>(out: &mut W, text: &str) -> io::Result<()> {
+    send_event(
+        out,
+        "output",
+        json!({ "category": "important", "output": format!("{text}\n") }),
+    )
+}
+
+/// What to say when a step runs off either end of the recording.
+fn boundary_notice(state: &Option<State>, at_end: bool) -> String {
+    let total = state.as_ref().map(|s| s.events.len()).unwrap_or(0);
+    if at_end {
+        format!("— end of trace ({total} records). Step back to review, or stop the session. —")
+    } else {
+        "— start of trace. Step forward, or stop the session. —".to_string()
+    }
+}
+
 /// One record's text as a DAP `output` event. `source`/`line` make the console
 /// line clickable back to the code.
 ///
@@ -1001,6 +1023,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         s.goto_end();
                     }
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
+                    send_notice(&mut stdout, &boundary_notice(&state, true))?;
                     send_stopped_desc(&mut stdout, &state, "pause", "End of trace")?;
                 }
             }
@@ -1013,6 +1036,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     send_stopped(&mut stdout, &state, "step")?;
                 } else {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
+                    send_notice(&mut stdout, &boundary_notice(&state, true))?;
                     send_stopped_desc(&mut stdout, &state, "pause", "End of trace")?;
                 }
             }
@@ -1025,7 +1049,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 send_response(&mut stdout, req.seq, "stepBack", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepBack ok={}", ok));
                 sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped(&mut stdout, &state, "step")?;
+                if !ok {
+                    send_notice(&mut stdout, &boundary_notice(&state, false))?;
+                }
+                send_stopped(&mut stdout, &state, "step")?;
             }
             "reverseContinue" => {
                 let stop = state
@@ -1045,6 +1072,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &format!("reverseContinue stop_at={:?}", stop),
                 );
                 sync_console(&mut stdout, &state, &mut emitted_upto)?;
+                if stop.is_none() {
+                    send_notice(&mut stdout, "— no earlier breakpoint. —")?;
+                }
                 send_stopped(
                     &mut stdout,
                     &state,
@@ -1060,6 +1090,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     send_stopped(&mut stdout, &state, "step")?;
                 } else {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
+                    send_notice(&mut stdout, &boundary_notice(&state, true))?;
                     send_stopped_desc(&mut stdout, &state, "pause", "End of trace")?;
                 }
             }
@@ -1072,6 +1103,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     send_stopped(&mut stdout, &state, "step")?;
                 } else {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
+                    send_notice(&mut stdout, &boundary_notice(&state, true))?;
                     send_stopped_desc(&mut stdout, &state, "pause", "End of trace")?;
                 }
             }
