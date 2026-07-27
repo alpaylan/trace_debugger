@@ -56,6 +56,43 @@ pub fn log_path_for(db_path: &str) -> std::path::PathBuf {
     std::path::Path::new(db_path).with_extension("log")
 }
 
+/// Resolve a recorded source path to an absolute, canonical one.
+///
+/// `tracing` reports paths as written in the source — relative to the package
+/// root (`src/board.rs`). Storing them that way makes every consumer re-derive
+/// the root, and each gets it slightly differently: the debugger used the launch
+/// configuration's `cwd`, so opening a frame failed whenever that wasn't exactly
+/// the directory the program ran in. Resolving once, here, means the database is
+/// self-contained and every consumer just opens the path.
+///
+/// Results are cached: the same handful of files recur across every event, and
+/// canonicalize() is a syscall.
+fn absolute_source(
+    cache: &mut HashMap<String, String>,
+    root: &str,
+    file: Option<String>,
+) -> Option<String> {
+    let file = file?;
+    if let Some(hit) = cache.get(&file) {
+        return Some(hit.clone());
+    }
+    let p = std::path::Path::new(&file);
+    let joined = if p.is_absolute() || root.is_empty() {
+        p.to_path_buf()
+    } else {
+        std::path::Path::new(root).join(p)
+    };
+    // Fall back to the joined path if the file isn't there (a macro-expanded or
+    // generated location) — better a best-effort path than none.
+    let abs = joined
+        .canonicalize()
+        .unwrap_or(joined)
+        .to_string_lossy()
+        .into_owned();
+    cache.insert(file, abs.clone());
+    Some(abs)
+}
+
 /// Collapse to a single line: the line<->id mapping breaks if a record's text
 /// spans lines.
 fn one_line(s: &str) -> String {
@@ -257,10 +294,12 @@ impl TraceLayer {
             // Apply the shared, versioned schema (single source of truth).
             conn.execute_batch(SCHEMA_SQL)?;
             // Record run metadata so consumers can version-check and resolve sources.
+            let source_root = std::env::current_dir()
+                .and_then(|p| p.canonicalize())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
             {
-                let source_root = std::env::current_dir()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let source_root = source_root.clone();
                 let created_at = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
                 let mut set_meta =
                     conn.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)")?;
@@ -281,6 +320,8 @@ impl TraceLayer {
             )?;
             // Companion .log, written in lockstep with the events table.
             let mut log = LogWriter::open(&db_path, &conn)?;
+            // Recorded path -> absolute path, so consumers never need the cwd.
+            let mut paths: HashMap<String, String> = HashMap::new();
 
             while let Ok(msg) = rx.recv() {
                 match msg {
@@ -294,6 +335,7 @@ impl TraceLayer {
                         fields,
                         ts_ns,
                     } => {
+                        let file = absolute_source(&mut paths, &source_root, file);
                         insert_span.execute(params![
                             id,
                             parent_id,
@@ -319,6 +361,7 @@ impl TraceLayer {
                         fields,
                         ts_ns,
                     } => {
+                        let file = absolute_source(&mut paths, &source_root, file);
                         let line_no = line.map(|x| x as i64);
                         let fields_str = fields.to_string();
                         insert_event.execute(params![

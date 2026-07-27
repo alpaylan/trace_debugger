@@ -79,6 +79,35 @@ fn fields_json(v: &Value) -> String {
     if v.is_null() { "{}".to_string() } else { v.to_string() }
 }
 
+/// Resolve a recorded path against the session's `source_root` so the database
+/// stores absolute paths (see the same reasoning in the library's writer).
+fn absolute_source(
+    cache: &mut HashMap<(u64, String), String>,
+    roots: &HashMap<u64, String>,
+    session: u64,
+    file: Option<String>,
+) -> Option<String> {
+    let file = file?;
+    let key = (session, file.clone());
+    if let Some(hit) = cache.get(&key) {
+        return Some(hit.clone());
+    }
+    let root = roots.get(&session).cloned().unwrap_or_default();
+    let p = std::path::Path::new(&file);
+    let joined = if p.is_absolute() || root.is_empty() {
+        p.to_path_buf()
+    } else {
+        std::path::Path::new(&root).join(p)
+    };
+    let abs = joined
+        .canonicalize()
+        .unwrap_or(joined)
+        .to_string_lossy()
+        .into_owned();
+    cache.insert(key, abs.clone());
+    Some(abs)
+}
+
 /// Accept a nanosecond timestamp as a JSON number OR a decimal string. int64
 /// nanos exceed JS's safe-integer range, so JS SDKs (and OTLP/JSON) send strings.
 fn de_nanos<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
@@ -116,6 +145,10 @@ fn writer_loop(db: &str, rx: Receiver<(u64, Msg)>) -> rusqlite::Result<()> {
         .unwrap_or(1);
     let mut map: HashMap<(u64, i64), i64> = HashMap::new();
     let mut meta_written = false;
+    // Per-session source root (from `hello`) plus a resolved-path cache, so the
+    // database holds absolute paths and consumers never need a working directory.
+    let mut roots: HashMap<u64, String> = HashMap::new();
+    let mut paths: HashMap<(u64, String), String> = HashMap::new();
     // Companion .log, written in lockstep with the events table.
     let mut log = trace_debugger::LogWriter::open(db, &conn)
         .map_err(|e| rusqlite::Error::InvalidPath(format!("log: {e}").into()))?;
@@ -123,6 +156,9 @@ fn writer_loop(db: &str, rx: Receiver<(u64, Msg)>) -> rusqlite::Result<()> {
     while let Ok((session, msg)) = rx.recv() {
         match msg {
             Msg::Hello { schema_version, producer, source_root } => {
+                if let Some(root) = source_root.clone() {
+                    roots.insert(session, root);
+                }
                 if !meta_written {
                     set_meta.execute(params!["schema_version", schema_version.to_string()])?;
                     if let Some(p) = producer {
@@ -139,6 +175,7 @@ fn writer_loop(db: &str, rx: Receiver<(u64, Msg)>) -> rusqlite::Result<()> {
                 next_global += 1;
                 map.insert((session, span), gid);
                 let pgid = parent.and_then(|p| map.get(&(session, p)).copied());
+                let file = absolute_source(&mut paths, &roots, session, file);
                 ins_span.execute(params![
                     gid, pgid, name, file, line, module, fields_json(&fields), ts
                 ])?;
@@ -150,6 +187,7 @@ fn writer_loop(db: &str, rx: Receiver<(u64, Msg)>) -> rusqlite::Result<()> {
             }
             Msg::Event { span, level, message, file, line, module, fields, ts } => {
                 let sgid = span.and_then(|s| map.get(&(session, s)).copied());
+                let file = absolute_source(&mut paths, &roots, session, file);
                 let fields_str = fields_json(&fields);
                 ins_event.execute(params![
                     sgid, level, message, file, line, module, fields_str, ts
