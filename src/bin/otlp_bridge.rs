@@ -187,9 +187,10 @@ async fn logs(State(db): State<Shared>, Json(body): Json<Value>) -> Json<Value> 
                     ins,
                     params![span_id, level, message, &file, line, Option::<String>::None, &fields, ts],
                 );
+                let event_id = db.conn.last_insert_rowid();
                 let _ = db
                     .log
-                    .append(ts, &level, file.as_deref(), line, &message, &fields);
+                    .append(event_id, ts, &level, file.as_deref(), line, &message, &fields);
             }
         }
     }

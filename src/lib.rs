@@ -42,13 +42,14 @@ pub fn read_meta(conn: &Connection, key: &str) -> Option<String> {
 // Companion .log file
 //
 // Every collector writes the trace database AND a plain-text `.log` beside it,
-// in the same step, so the two can never drift. The join between them is
-// positional: **line N of the log is event id N**. That single invariant is what
-// lets an editor treat the log as the document (go-to-source, colors, folding)
+// in the same step, so the two can never drift. Each record starts with its
+// **event id**, which is what ties a line back to the database and lets an editor
+// treat the log as the document (go-to-source, colors, jumping into the debugger)
 // while the database backs the richer views (fields, spans, stepping).
 //
-// Keeping the invariant means a log line must never contain a newline, and the
-// log must be rebuilt from the database whenever it could be out of step.
+// A record prints its full text, spanning lines when the program printed multiple
+// lines; continuation lines are indented and carry no id. The log is rebuilt from
+// the database on open, so reopening a trace cannot double-write it.
 // ---------------------------------------------------------------------------
 
 /// The companion log path for a trace database (`trace.db` -> `trace.log`).
@@ -103,25 +104,8 @@ fn one_line(s: &str) -> String {
     }
 }
 
-/// How much of a message to keep on a log line before summarising.
-const LOG_MESSAGE_WIDTH: usize = 200;
-
-/// Summarise a message for the log line. Multi-line output (a rendered board, a
-/// pretty-printed struct) would otherwise become one unreadable escaped blob, so
-/// the log keeps the first line — usually the label the value was printed under —
-/// and marks that there is more. The database always holds the full text, which
-/// is what the debugger and web UI show.
-fn log_message(s: &str) -> String {
-    let mut first = s.lines().next().unwrap_or("").trim_end().to_string();
-    let truncated = first.chars().count() > LOG_MESSAGE_WIDTH;
-    if truncated {
-        first = first.chars().take(LOG_MESSAGE_WIDTH).collect();
-    }
-    if truncated || s.lines().count() > 1 {
-        first.push_str(" …");
-    }
-    one_line(&first)
-}
+/// Indent for the continuation lines of a multi-line message.
+const CONTINUATION: &str = "        ";
 
 /// Render `fields_json` as `k=v` pairs (the `message` key duplicates the message).
 fn inline_fields(fields_json: &str) -> String {
@@ -142,11 +126,25 @@ fn inline_fields(fields_json: &str) -> String {
         .join(" ")
 }
 
-/// One event as a single log line, e.g.
-/// `2026-07-22T12:04:33.441Z  WARN   examples/demo.rs:38  gateway declined  code=insufficient_funds`
+/// One event, rendered for the log:
+///
+/// ```text
+/// 26    2026-07-22T12:04:33.441Z  WARN   examples/demo.rs:38  gateway declined  code=insufficient_funds
+/// 27    2026-07-22T12:04:33.442Z  PRINT  src/board.rs:685     positive_rays(Northeast):
+///         8 . . . . . . . .
+///         7 . . . . . . . .
+/// ```
+///
+/// A record's full text is printed, spanning lines when the program printed
+/// multiple lines — a log that hides what was printed is not much of a log, and
+/// rendered boards or pretty-printed structs only read correctly with their line
+/// breaks intact. Continuation lines are indented, and the leading **event id**
+/// is what ties a line back to the database (line position cannot, once a record
+/// can occupy several lines).
 ///
 /// The `file:line` token is what an editor parses for go-to-source.
 pub fn format_log_line(
+    id: i64,
     ts_ns: i64,
     level: &str,
     file: Option<&str>,
@@ -165,11 +163,19 @@ pub fn format_log_line(
         (Some(f), None) => f.to_string(),
         _ => "-".to_string(),
     };
-    let mut s = format!("{ts}  {level:<5}  {loc}  {}", log_message(message));
+
+    let mut lines = message.lines();
+    let head = lines.next().unwrap_or("").trim_end();
+    let mut s = format!("{id:<6}{ts}  {level:<5}  {loc}  {head}");
     let fields = inline_fields(fields_json);
     if !fields.is_empty() {
         s.push_str("  ");
         s.push_str(&fields);
+    }
+    for rest in lines {
+        s.push('\n');
+        s.push_str(CONTINUATION);
+        s.push_str(rest.trim_end());
     }
     s
 }
@@ -209,15 +215,8 @@ impl LogWriter {
             "SELECT id, ts_ns, level, file, line, message, fields_json FROM events ORDER BY id",
         )?;
         let mut rows = stmt.query([])?;
-        let mut expected: i64 = 1;
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
-            // Ids are normally contiguous from 1; pad if a row ever went missing
-            // so later lines still land on their own id.
-            while expected < id {
-                writeln!(out)?;
-                expected += 1;
-            }
             let ts: i64 = r.get(1)?;
             let level: String = r.get(2)?;
             let file: Option<String> = r.get(3)?;
@@ -228,9 +227,8 @@ impl LogWriter {
             writeln!(
                 out,
                 "{}",
-                format_log_line(ts, &level, shown.as_deref(), line, &message, &fields)
+                format_log_line(id, ts, &level, shown.as_deref(), line, &message, &fields)
             )?;
-            expected = id + 1;
         }
         out.flush()?;
         Ok(Self { out, root })
@@ -248,6 +246,7 @@ impl LogWriter {
     /// can be tailed live while the program runs.
     pub fn append(
         &mut self,
+        id: i64,
         ts_ns: i64,
         level: &str,
         file: Option<&str>,
@@ -260,7 +259,7 @@ impl LogWriter {
         writeln!(
             self.out,
             "{}",
-            format_log_line(ts_ns, level, shown.as_deref(), line, message, fields_json)
+            format_log_line(id, ts_ns, level, shown.as_deref(), line, message, fields_json)
         )?;
         self.out.flush()
     }
@@ -402,7 +401,9 @@ impl TraceLayer {
                             ts_ns,
                         ])?;
                         // Same event, same order, into the companion log.
+                        let event_id = conn.last_insert_rowid();
                         log.append(
+                            event_id,
                             ts_ns,
                             &level,
                             file.as_deref(),

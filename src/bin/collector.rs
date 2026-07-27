@@ -194,7 +194,8 @@ fn writer_loop(db: &str, rx: Receiver<(u64, Msg)>) -> rusqlite::Result<()> {
                     sgid, level, message, file, line, module, fields_str, ts
                 ])?;
                 // Same event, same order, into the companion log.
-                let _ = log.append(ts, &level, file.as_deref(), line, &message, &fields_str);
+                let event_id = conn.last_insert_rowid();
+                let _ = log.append(event_id, ts, &level, file.as_deref(), line, &message, &fields_str);
             }
             Msg::Unknown => {}
         }

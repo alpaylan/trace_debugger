@@ -9,33 +9,43 @@ app ──▶ writer ──┬──▶ trace.db    structured: spans, fields, s
                  └──▶ trace.log   text: greppable, tailable, editor-native
 ```
 
-## The invariant
+## The join
 
-> **Line N of `trace.log` is event id N in `trace.db`.**
+> **Each record begins with its event id in `trace.db`.**
 
-That single positional mapping is the join between the two, and it's what lets an
-editor treat the log as *the document* while the database backs the richer views.
-Two rules keep it true:
+That id is the join between the two files, and it's what lets an editor treat the
+log as *the document* while the database backs the richer views. On open, the log
+is **rebuilt from the database**, then appended to, so reopening an existing trace
+(a second collector run) stays in step instead of double-writing. Records are
+flushed as they're written, so the log can be tailed live (`tail -f trace.log`)
+while the program runs.
 
-- A line never contains a newline — `\n`/`\r` inside a message or field value are
-  escaped, so one event is always exactly one line.
-- On open, the log is **rebuilt from the database**, then appended to. Reopening an
-  existing trace (a second collector run) therefore stays in step instead of
-  double-writing or starting over.
+An earlier version instead relied on "line N is event id N". That forced every
+record onto one line, so multi-line output — a rendered board, a pretty-printed
+struct, a stack trace — had to be escaped into an unreadable blob or summarised
+away. A log that hides what was printed isn't much of a log, so the id moved into
+the text.
 
-Lines are flushed as they're written, so the log can be tailed live
-(`tail -f trace.log`) while the program runs.
-
-## Line format
+## Record format
 
 ```
-2026-07-22T12:04:33.441Z  WARN   examples/demo.rs:38  gateway declined  code=insufficient_funds
-└── UTC, ms precision ──┘  └lvl┘  └── file:line ────┘  └── message ──┘  └── fields k=v ──┘
+27    2026-07-22T12:04:33.441Z  WARN   examples/demo.rs:38  gateway declined  code=insufficient_funds
+└id┘  └── UTC, ms precision ─┘  └lvl┘  └── file:line ────┘  └── message ──┘  └── fields k=v ──┘
 ```
 
-Fields are separated by two spaces. `file:line` is absent as `-` when the event has
-no location. `level` is the normalized set (`TRACE`/`DEBUG`/`INFO`/`WARN`/`ERROR`/
-`PRINT`).
+A record prints its full text. When the program printed multiple lines, the rest
+follow indented and carry no id:
+
+```
+28    2026-07-22T12:04:33.442Z  PRINT  src/board.rs:685  positive_rays(Northeast):
+        8 . . . . . . . .
+        7 . . . . . . . .
+```
+
+Fields are separated by two spaces. `file:line` is `-` when the event has no
+location. `level` is the normalized set (`TRACE`/`DEBUG`/`INFO`/`WARN`/`ERROR`/
+`PRINT`). Paths are shown relative to the trace's `source_root` — the database
+stores them absolute, so tools are self-contained while the log stays readable.
 
 ## What it enables
 
@@ -47,7 +57,7 @@ at all:
 | go-to-source (F12) | parse `file:line` from the line | ✅ |
 | color by level | parse the level token | ✅ |
 | hover: level, time, fields | the line itself | ✅ |
-| "debug from here" | DAP `traceGoto`, event id = line number | ✅ |
+| "debug from here" | DAP `traceGoto` with the record's event id | ✅ |
 | find / regex | the editor's own search | ✅ (built in) |
 | outline / folding: span tree | database | planned |
 
@@ -62,8 +72,8 @@ other log files — every provider no-ops on a line that isn't ours.
 ```
 
 It moves the session to that event and emits `stopped`, so the call stack,
-variables, and current line all follow. With line N == event id N, "jump the
-debugger to this log line" is just the cursor's line number.
+variables, and current line all follow. The extension reads the id from the record
+the cursor is in — including from inside a multi-line message.
 
 **No session needed to start.** Because a log and its database are siblings
 (`demo.log` ↔ `demo.db`), jumping with nothing running starts a session on that

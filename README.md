@@ -245,12 +245,13 @@ cargo run --bin server -- --db-path demo.db --static-dir web/dist   # web UI
 ## The companion `.log`
 
 Every writer emits a plain-text `trace.log` beside `trace.db`, in the same step, so
-the two never drift. The join is positional — **log line N is event id N** — which
-makes the log greppable and tailable (`tail -f trace.log`) while the database backs
-the structured views. See [`docs/log-companion.md`](docs/log-companion.md).
+the two never drift. Each record starts with its **event id**, which joins it back
+to the database, and prints its full text — multi-line output keeps its line breaks
+— while staying greppable and tailable (`tail -f trace.log`). See
+[`docs/log-companion.md`](docs/log-companion.md).
 
 ```
-2026-07-22T12:04:33.441Z  WARN   examples/demo.rs:38  gateway declined  code=insufficient_funds
+27    2026-07-22T12:04:33.441Z  WARN   examples/demo.rs:38  gateway declined  code=insufficient_funds
 ```
 
 ## Multi-language support

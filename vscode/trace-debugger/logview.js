@@ -8,7 +8,9 @@
 //
 // The location lives in the text, so go-to-source and colouring need no database
 // access at all. The one thing that does connect back to the trace is the jump
-// command, which relies on the file's core invariant: **log line N is event id N**.
+// command, which uses the **event id** each record line begins with. A record's
+// message may span lines, so a cursor on a continuation line resolves to the
+// nearest record line above it.
 'use strict';
 const vscode = require('vscode');
 const path = require('path');
@@ -16,26 +18,30 @@ const fs = require('fs');
 
 const LOG_SELECTOR = { scheme: 'file', pattern: '**/*.log' };
 
-// ts + 2sp + level(padded) + 2sp + file:line + 2sp + message [+ 2sp + fields]
-const LINE_RE = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)( +)([A-Z]+)( +)(\S+)( {2,})(.*)$/;
+// id + ts + 2sp + level(padded) + 2sp + file:line + 2sp + message [+ 2sp + fields]
+// A record's message may span lines; continuation lines are indented and carry
+// no id, so the event id is read from the line rather than its position.
+const LINE_RE = /^(\d+)( +)(\d{4}-\d{2}-\d{2}T[\d:.]+Z)( +)([A-Z]+)( +)(\S+)( {2,})(.*)$/;
 const LEVELS = new Set(['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'PRINT']);
 
-/// Parse one line, returning null for anything that isn't a trace log line.
+/// Parse one line, returning null for anything that isn't a trace event line
+/// (including a continuation line, which belongs to the event above it).
 /// Column offsets are cumulative group lengths (the regex spans the whole line).
 function parseLine(text) {
   const m = LINE_RE.exec(text);
   if (!m) return null;
-  const [, ts, sp1, level, sp2, loc, sp3, rest] = m;
+  const [, id, sp0, ts, sp1, level, sp2, loc, sp3, rest] = m;
   if (!LEVELS.has(level)) return null;
 
-  const tsStart = 0;
-  const levelStart = ts.length + sp1.length;
+  const tsStart = id.length + sp0.length;
+  const levelStart = tsStart + ts.length + sp1.length;
   const locStart = levelStart + level.length + sp2.length;
   const restStart = locStart + loc.length + sp3.length;
 
   const locMatch = /^(.+):(\d+)$/.exec(loc);
   const parts = rest.split(/ {2,}/);
   return {
+    id: parseInt(id, 10),
     ts,
     level,
     file: locMatch ? locMatch[1] : null,
@@ -44,12 +50,23 @@ function parseLine(text) {
     message: parts[0] || '',
     fields: parts.slice(1).join('  '),
     ranges: {
-      ts: [tsStart, ts.length],
+      id: [0, id.length],
+      ts: [tsStart, tsStart + ts.length],
       level: [levelStart, levelStart + level.length],
       loc: [locStart, locStart + loc.length],
       rest: [restStart, restStart + rest.length],
     },
   };
+}
+
+/// The event a line belongs to: the line itself, or the nearest event line above
+/// it when the cursor sits on a continuation line (inside a printed board, say).
+function eventAt(doc, lineNo) {
+  for (let n = lineNo; n >= 0 && n > lineNo - 500; n--) {
+    const parsed = parseLine(doc.lineAt(n).text);
+    if (parsed) return parsed;
+  }
+  return null;
 }
 
 /// Resolve a logged (usually repo-relative) path against the workspace.
@@ -77,6 +94,7 @@ const dim = () => vscode.window.createTextEditorDecorationType({
   color: new vscode.ThemeColor('descriptionForeground'),
 });
 const decorations = {
+  id: dim(),
   ts: dim(),
   fields: dim(),
   loc: vscode.window.createTextEditorDecorationType({
@@ -96,7 +114,7 @@ const decorations = {
 function decorate(editor) {
   if (!editor || !editor.document.fileName.endsWith('.log')) return;
   const doc = editor.document;
-  const buckets = { ts: [], loc: [], fields: [] };
+  const buckets = { id: [], ts: [], loc: [], fields: [] };
   for (const key of Object.keys(decorations.level)) buckets[key] = [];
 
   for (const visible of editor.visibleRanges) {
@@ -106,6 +124,7 @@ function decorate(editor) {
       const parsed = parseLine(doc.lineAt(n).text);
       if (!parsed) continue;
       const r = (pair) => new vscode.Range(n, pair[0], n, pair[1]);
+      buckets.id.push(r(parsed.ranges.id));
       buckets.ts.push(r(parsed.ranges.ts));
       buckets.loc.push(r(parsed.ranges.loc));
       if (buckets[parsed.level]) buckets[parsed.level].push(r(parsed.ranges.level));
@@ -115,6 +134,7 @@ function decorate(editor) {
       }
     }
   }
+  editor.setDecorations(decorations.id, buckets.id);
   editor.setDecorations(decorations.ts, buckets.ts);
   editor.setDecorations(decorations.loc, buckets.loc);
   editor.setDecorations(decorations.fields, buckets.fields);
@@ -205,7 +225,7 @@ function activate(context) {
   context.subscriptions.push(
     vscode.languages.registerDefinitionProvider(LOG_SELECTOR, {
       provideDefinition(doc, position) {
-        const parsed = parseLine(doc.lineAt(position.line).text);
+        const parsed = eventAt(doc, position.line);
         if (!parsed || !parsed.file) return null;
         const target = resolveFile(doc, parsed.file);
         if (!target) return null;
@@ -219,7 +239,7 @@ function activate(context) {
   context.subscriptions.push(
     vscode.languages.registerHoverProvider(LOG_SELECTOR, {
       provideHover(doc, position) {
-        const parsed = parseLine(doc.lineAt(position.line).text);
+        const parsed = eventAt(doc, position.line);
         if (!parsed) return null;
         const md = new vscode.MarkdownString();
         md.appendMarkdown(`**${parsed.level}** &nbsp; ${parsed.message}\n\n`);
@@ -227,7 +247,7 @@ function activate(context) {
         if (parsed.file) md.appendMarkdown(` &nbsp;·&nbsp; \`${parsed.loc}\``);
         md.appendMarkdown(`\n\n`);
         if (parsed.fields) md.appendCodeblock(parsed.fields.split(/\s+/).join('\n'), 'properties');
-        md.appendMarkdown(`\n_event #${position.line + 1}_`);
+        md.appendMarkdown(`\n_event #${parsed.id}_`);
         return new vscode.Hover(md);
       },
     })
@@ -238,8 +258,8 @@ function activate(context) {
     vscode.commands.registerCommand('traceDebugger.gotoEventFromLog', async () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor) return;
-      const lineNo = editor.selection.active.line;
-      if (!parseLine(editor.document.lineAt(lineNo).text)) {
+      const event = eventAt(editor.document, editor.selection.active.line);
+      if (!event) {
         vscode.window.showWarningMessage('Not a trace log line.');
         return;
       }
@@ -247,7 +267,7 @@ function activate(context) {
       // database are siblings, so we know exactly which trace to replay.
       const session = await ensureSession(editor.document);
       if (!session) return;
-      await jumpTo(session, lineNo + 1);
+      await jumpTo(session, event.id);
     })
   );
 
@@ -264,4 +284,4 @@ function activate(context) {
   refresh();
 }
 
-module.exports = { activate, parseLine };
+module.exports = { activate, parseLine, eventAt };
