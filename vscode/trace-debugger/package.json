@@ -13,9 +13,35 @@
   "main": "./extension.js",
   "activationEvents": [
     "onDebugResolve:trace",
-    "onDebugDynamicConfigurations:trace"
+    "onDebugDynamicConfigurations:trace",
+    "onLanguage:log",
+    "onLanguage:plaintext"
   ],
   "contributes": {
+    "commands": [
+      {
+        "command": "traceDebugger.gotoEventFromLog",
+        "title": "Trace: Debug From This Log Line",
+        "category": "Trace"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "traceDebugger.gotoEventFromLog",
+          "when": "resourceExtname == .log",
+          "group": "navigation@1"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "traceDebugger.gotoEventFromLog",
+        "key": "ctrl+alt+enter",
+        "mac": "cmd+alt+enter",
+        "when": "editorTextFocus && resourceExtname == .log"
+      }
+    ],
     "configuration": {
       "title": "Trace Debugger",
       "properties": {

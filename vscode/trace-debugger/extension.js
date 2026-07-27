@@ -3,6 +3,7 @@
 const vscode = require('vscode');
 const path = require('path');
 const fs = require('fs');
+const logview = require('./logview');
 
 function workspaceRoot(folder) {
   if (folder && folder.uri) return folder.uri.fsPath;
@@ -65,6 +66,9 @@ function activate(context) {
   context.subscriptions.push(
     vscode.debug.registerDebugAdapterDescriptorFactory('trace', factory)
   );
+
+  // Editor features for the companion trace.log.
+  logview.activate(context);
 }
 
 function deactivate() {}

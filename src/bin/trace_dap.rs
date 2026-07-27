@@ -233,6 +233,18 @@ impl State {
         }
     }
 
+    /// Jump straight to an event by its database id. This is the bridge from the
+    /// companion `.log` (whose line N is event id N) back into the debugger.
+    fn goto_event_id(&mut self, id: i64) -> bool {
+        match self.events.iter().position(|e| e.id == id) {
+            Some(i) => {
+                self.idx = i;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Reverse of `step_next` — the whole run is already recorded, so stepping
     /// backwards is just moving the cursor. Returns false at the very start.
     fn step_back(&mut self) -> bool {
@@ -903,6 +915,32 @@ fn main() -> Result<(), Box<dyn Error>> {
                     send_stopped(&mut stdout, "step")?;
                 } else {
                     send_event(&mut stdout, "terminated", json!({}))?;
+                }
+            }
+            // Custom request (not part of DAP): jump to an event by id, so the
+            // companion .log can drive the debugger — clicking a log line moves
+            // the stack/variables/editor to that moment.
+            "traceGoto" => {
+                let event_id = req.arguments.get("eventId").and_then(|v| v.as_i64());
+                let ok = match (state.as_mut(), event_id) {
+                    (Some(s), Some(id)) => s.goto_event_id(id),
+                    _ => false,
+                };
+                send_response(
+                    &mut stdout,
+                    req.seq,
+                    "traceGoto",
+                    ok,
+                    if ok { None } else { Some("no such event") },
+                    None,
+                )?;
+                log_output(
+                    &mut stdout,
+                    log_enabled,
+                    &format!("traceGoto event_id={event_id:?} ok={ok}"),
+                );
+                if ok {
+                    send_stopped(&mut stdout, "goto")?;
                 }
             }
             "disconnect" | "terminate" => {

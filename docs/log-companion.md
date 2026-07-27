@@ -42,14 +42,28 @@ no location. `level` is the normalized set (`TRACE`/`DEBUG`/`INFO`/`WARN`/`ERROR
 Because the location is *in the text*, most editor features need no database access
 at all:
 
-| Feature | Source |
-|---|---|
-| go-to-source (F12) | parse `file:line` from the line |
-| color by level | parse the level token |
-| find / regex | the editor's own search |
-| hover: full fields, span | database, by event id = line number |
-| outline / folding: span tree | database |
-| "debug from here" | DAP `traceGoto` with event id = line number |
+| Feature | Source | Status |
+|---|---|---|
+| go-to-source (F12) | parse `file:line` from the line | ✅ |
+| color by level | parse the level token | ✅ |
+| hover: level, time, fields | the line itself | ✅ |
+| "debug from here" | DAP `traceGoto`, event id = line number | ✅ |
+| find / regex | the editor's own search | ✅ (built in) |
+| outline / folding: span tree | database | planned |
+
+The VS Code side lives in `vscode/trace-debugger/logview.js`. It registers against a
+plain `**/*.log` pattern rather than contributing a language, so it never hijacks
+other log files — every provider no-ops on a line that isn't ours.
+
+`traceGoto` is a custom (non-DAP) request the adapter accepts:
+
+```jsonc
+{ "command": "traceGoto", "arguments": { "eventId": 26 } }
+```
+
+It moves the session to that event and emits `stopped`, so the call stack,
+variables, and current line all follow. With line N == event id N, "jump the
+debugger to this log line" is just the cursor's line number.
 
 ## Path
 
