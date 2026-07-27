@@ -214,14 +214,22 @@ impl State {
         if self.breakpoints.is_empty() {
             return None;
         }
-        let start = self.idx + 1;
-        for i in start..self.events.len() {
+        let saved = self.idx;
+        for i in (self.idx + 1)..self.events.len() {
             self.idx = i;
             if self.at_breakpoint() {
                 return Some(i);
             }
         }
+        self.idx = saved; // no hit: leave the cursor for the caller to place
         None
+    }
+
+    /// Park on the last recorded event.
+    fn goto_end(&mut self) {
+        if !self.events.is_empty() {
+            self.idx = self.events.len() - 1;
+        }
     }
 
     fn step_next(&mut self) -> bool {
@@ -397,6 +405,20 @@ fn send_stopped<W: Write>(out: &mut W, reason: &str) -> io::Result<()> {
         out,
         "stopped",
         json!({"reason": reason, "threadId": 1, "preserveFocusHint": false}),
+    )
+}
+
+/// A stop carrying a human-readable reason, shown in the UI as-is.
+fn send_stopped_desc<W: Write>(out: &mut W, reason: &str, description: &str) -> io::Result<()> {
+    send_event(
+        out,
+        "stopped",
+        json!({
+            "reason": reason,
+            "threadId": 1,
+            "preserveFocusHint": false,
+            "description": description,
+        }),
     )
 }
 
@@ -849,20 +871,26 @@ fn main() -> Result<(), Box<dyn Error>> {
                     log_enabled,
                     &format!("continue stop_at={:?}", stop),
                 );
+                // Reaching the end is not the end of the session: this is a
+                // recording, and you can step back out of it. Park on the last
+                // event and stay live — the user ends the session with Stop.
                 if stop.is_some() {
                     send_stopped(&mut stdout, "breakpoint")?;
                 } else {
-                    send_event(&mut stdout, "terminated", json!({}))?;
+                    if let Some(s) = state.as_mut() {
+                        s.goto_end();
+                    }
+                    send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
             }
             "next" => {
                 let ok = state.as_mut().map(|s| s.step_next()).unwrap_or(false);
-                send_response(&mut stdout, req.seq, "next", ok, None, None)?;
+                send_response(&mut stdout, req.seq, "next", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("next ok={}", ok));
                 if ok {
                     send_stopped(&mut stdout, "step")?;
                 } else {
-                    send_event(&mut stdout, "terminated", json!({}))?;
+                    send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
             }
             // Reverse execution. The run is recorded, so these just walk the
@@ -899,22 +927,22 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             "stepIn" => {
                 let ok = state.as_mut().map(|s| s.step_in()).unwrap_or(false);
-                send_response(&mut stdout, req.seq, "stepIn", ok, None, None)?;
+                send_response(&mut stdout, req.seq, "stepIn", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepIn ok={}", ok));
                 if ok {
                     send_stopped(&mut stdout, "step")?;
                 } else {
-                    send_event(&mut stdout, "terminated", json!({}))?;
+                    send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
             }
             "stepOut" => {
                 let ok = state.as_mut().map(|s| s.step_out()).unwrap_or(false);
-                send_response(&mut stdout, req.seq, "stepOut", ok, None, None)?;
+                send_response(&mut stdout, req.seq, "stepOut", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepOut ok={}", ok));
                 if ok {
                     send_stopped(&mut stdout, "step")?;
                 } else {
-                    send_event(&mut stdout, "terminated", json!({}))?;
+                    send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
             }
             // Custom request (not part of DAP): jump to an event by id, so the

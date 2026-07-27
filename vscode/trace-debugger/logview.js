@@ -166,11 +166,16 @@ function activate(context) {
         vscode.window.showWarningMessage('Not a trace log line.');
         return;
       }
+      // The jump needs a *running* session — this drives the live debuggee, it
+      // doesn't start one. Offer to start it rather than just complaining.
       const session = vscode.debug.activeDebugSession;
       if (!session || session.type !== 'trace') {
-        vscode.window.showWarningMessage(
-          'Start a Trace debug session first (Run and Debug → "Trace: Open …").'
+        const start = 'Start Debugging';
+        const pick = await vscode.window.showWarningMessage(
+          'No Trace debug session is running — start one to jump to this event.',
+          start
         );
+        if (pick === start) await vscode.commands.executeCommand('workbench.action.debug.start');
         return;
       }
       try {
