@@ -107,6 +107,16 @@ function activate(context) {
       createDebugAdapterTracker(session) {
         return {
           onDidSendMessage: async (m) => {
+            // Show where the session is in the companion log.
+            if (m && m.type === 'event' && m.event === 'stopped') {
+              const id = m.body && m.body.traceEventId;
+              if (typeof id === 'number') {
+                logview.setCurrentEvent({
+                  id,
+                  dbPath: session.configuration && session.configuration.dbPath,
+                });
+              }
+            }
             if (m && m.type === 'event' && m.event === 'traceConsoleReset') {
               try {
                 await vscode.commands.executeCommand(

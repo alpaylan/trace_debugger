@@ -150,6 +150,89 @@ function siblingDb(logUri) {
   return fs.existsSync(db) ? db : null;
 }
 
+// ---------------------------------------------------------------------------
+// Where the session is, shown in the log
+//
+// The log is the document, so the debugger's position belongs in it — the same
+// way an editor marks the current line in a source file. Reported by the adapter
+// on every stop (`traceEventId` on the stopped event), so no round trip.
+// ---------------------------------------------------------------------------
+const currentRecordDecoration = vscode.window.createTextEditorDecorationType({
+  isWholeLine: true,
+  backgroundColor: new vscode.ThemeColor('editor.stackFrameHighlightBackground'),
+  overviewRulerColor: new vscode.ThemeColor('editor.stackFrameHighlightBackground'),
+  overviewRulerLane: vscode.OverviewRulerLane.Full,
+});
+
+/// { id, dbPath } of the record the debug session is stopped on, or null.
+let currentEvent = null;
+
+/// Line of the record with this id. Records appear in ascending id order, so
+/// binary search — a trace's log can be very long, and a record can span lines,
+/// so each probe walks back to the record line it belongs to.
+function findRecordLine(doc, id) {
+  let lo = 0;
+  let hi = doc.lineCount - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    let n = mid;
+    let parsed = null;
+    while (n >= 0 && !(parsed = parseLine(doc.lineAt(n).text))) n--;
+    if (!parsed) {
+      lo = mid + 1;
+      continue;
+    }
+    if (parsed.id === id) return n;
+    if (parsed.id < id) lo = mid + 1;
+    else hi = n - 1;
+  }
+  return -1;
+}
+
+/// Last line of the record starting at `start` (its indented continuation lines).
+function recordEnd(doc, start) {
+  let end = start;
+  while (end + 1 < doc.lineCount) {
+    const next = doc.lineAt(end + 1);
+    if (parseLine(next.text) || next.text.trim() === '') break;
+    end++;
+  }
+  return end;
+}
+
+function highlightCurrent(editor, { reveal = false } = {}) {
+  if (!editor || !editor.document.fileName.endsWith('.log')) return;
+  const clear = () => editor.setDecorations(currentRecordDecoration, []);
+  if (!currentEvent) return clear();
+
+  // Only mark the log belonging to the trace being replayed.
+  const db = siblingDb(editor.document.uri);
+  if (!db || (currentEvent.dbPath && path.resolve(db) !== path.resolve(currentEvent.dbPath))) {
+    return clear();
+  }
+  const line = findRecordLine(editor.document, currentEvent.id);
+  if (line < 0) return clear();
+
+  const end = recordEnd(editor.document, line);
+  editor.setDecorations(currentRecordDecoration, [
+    new vscode.Range(line, 0, end, editor.document.lineAt(end).text.length),
+  ]);
+  if (reveal) {
+    editor.revealRange(
+      new vscode.Range(line, 0, end, 0),
+      vscode.TextEditorRevealType.InCenterIfOutsideViewport
+    );
+  }
+}
+
+/// Called when the session stops (or ends, with null).
+function setCurrentEvent(event) {
+  currentEvent = event;
+  for (const editor of vscode.window.visibleTextEditors) {
+    highlightCurrent(editor, { reveal: true });
+  }
+}
+
 /// Get a running trace session, starting one on the log's own database if there
 /// isn't one. Returns null if we can't (no sibling database, or start failed).
 async function ensureSession(doc) {
@@ -272,10 +355,25 @@ function activate(context) {
   );
 
   // Keep colouring current as editors, scrolling, and content change.
-  const refresh = () => decorate(vscode.window.activeTextEditor);
+  const refresh = () => {
+    const editor = vscode.window.activeTextEditor;
+    decorate(editor);
+    highlightCurrent(editor);
+  };
   context.subscriptions.push(
     vscode.window.onDidChangeActiveTextEditor(refresh),
-    vscode.window.onDidChangeTextEditorVisibleRanges((e) => decorate(e.textEditor)),
+    vscode.window.onDidChangeTextEditorVisibleRanges((e) => {
+      decorate(e.textEditor);
+      highlightCurrent(e.textEditor);
+    }),
+    // Opening the log after stepping should still show where the session is.
+    vscode.window.onDidChangeVisibleTextEditors((editors) => {
+      for (const editor of editors) {
+        decorate(editor);
+        highlightCurrent(editor);
+      }
+    }),
+    vscode.debug.onDidTerminateDebugSession(() => setCurrentEvent(null)),
     vscode.workspace.onDidChangeTextDocument((e) => {
       const editor = vscode.window.activeTextEditor;
       if (editor && e.document === editor.document) decorate(editor);
@@ -284,4 +382,4 @@ function activate(context) {
   refresh();
 }
 
-module.exports = { activate, parseLine, eventAt };
+module.exports = { activate, parseLine, eventAt, setCurrentEvent };

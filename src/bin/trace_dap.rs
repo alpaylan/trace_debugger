@@ -482,26 +482,32 @@ fn sync_console<W: Write>(
     Ok(())
 }
 
-fn send_stopped<W: Write>(out: &mut W, reason: &str) -> io::Result<()> {
-    send_event(
-        out,
-        "stopped",
-        json!({"reason": reason, "threadId": 1, "preserveFocusHint": false}),
-    )
+/// The id of the record the session is sitting on, carried on every stop so the
+/// client can show the position in the companion log without a round trip.
+/// (DAP allows extra properties on an event body; clients that don't know the
+/// field ignore it.)
+fn stopped_body(state: &Option<State>, reason: &str) -> Value {
+    let mut body = json!({"reason": reason, "threadId": 1, "preserveFocusHint": false});
+    if let Some(id) = state.as_ref().and_then(|s| s.current()).map(|ev| ev.id) {
+        body["traceEventId"] = json!(id);
+    }
+    body
+}
+
+fn send_stopped<W: Write>(out: &mut W, state: &Option<State>, reason: &str) -> io::Result<()> {
+    send_event(out, "stopped", stopped_body(state, reason))
 }
 
 /// A stop carrying a human-readable reason, shown in the UI as-is.
-fn send_stopped_desc<W: Write>(out: &mut W, reason: &str, description: &str) -> io::Result<()> {
-    send_event(
-        out,
-        "stopped",
-        json!({
-            "reason": reason,
-            "threadId": 1,
-            "preserveFocusHint": false,
-            "description": description,
-        }),
-    )
+fn send_stopped_desc<W: Write>(
+    out: &mut W,
+    state: &Option<State>,
+    reason: &str,
+    description: &str,
+) -> io::Result<()> {
+    let mut body = stopped_body(state, reason);
+    body["description"] = json!(description);
+    send_event(out, "stopped", body)
 }
 
 static mut LOG_FILE: Option<Mutex<io::BufWriter<std::fs::File>>> = None;
@@ -712,7 +718,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 // Now pause immediately so UI can display frames/variables
                 if !stopped_once {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped(&mut stdout, "entry")?;
+                    send_stopped(&mut stdout, &state, "entry")?;
                     stopped_once = true;
                 }
                 send_response(&mut stdout, req.seq, "configurationDone", true, None, None)?;
@@ -907,7 +913,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                          // even if configurationDone hasn't been seen yet.
                                          if !stopped_once {
                                              sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped(&mut stdout, "entry")?;
+                    send_stopped(&mut stdout, &state, "entry")?;
                                              stopped_once = true;
                                          }
                                      }
@@ -989,13 +995,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 // event and stay live — the user ends the session with Stop.
                 if stop.is_some() {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped(&mut stdout, "breakpoint")?;
+                    send_stopped(&mut stdout, &state, "breakpoint")?;
                 } else {
                     if let Some(s) = state.as_mut() {
                         s.goto_end();
                     }
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped_desc(&mut stdout, "pause", "End of trace")?;
+                    send_stopped_desc(&mut stdout, &state, "pause", "End of trace")?;
                 }
             }
             "next" => {
@@ -1004,10 +1010,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 log_output(&mut stdout, log_enabled, &format!("next ok={}", ok));
                 if ok {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped(&mut stdout, "step")?;
+                    send_stopped(&mut stdout, &state, "step")?;
                 } else {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped_desc(&mut stdout, "pause", "End of trace")?;
+                    send_stopped_desc(&mut stdout, &state, "pause", "End of trace")?;
                 }
             }
             // Reverse execution. The run is recorded, so these just walk the
@@ -1019,7 +1025,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 send_response(&mut stdout, req.seq, "stepBack", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepBack ok={}", ok));
                 sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped(&mut stdout, "step")?;
+                    send_stopped(&mut stdout, &state, "step")?;
             }
             "reverseContinue" => {
                 let stop = state
@@ -1041,6 +1047,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 sync_console(&mut stdout, &state, &mut emitted_upto)?;
                 send_stopped(
                     &mut stdout,
+                    &state,
                     if stop.is_some() { "breakpoint" } else { "step" },
                 )?;
             }
@@ -1050,10 +1057,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 log_output(&mut stdout, log_enabled, &format!("stepIn ok={}", ok));
                 if ok {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped(&mut stdout, "step")?;
+                    send_stopped(&mut stdout, &state, "step")?;
                 } else {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped_desc(&mut stdout, "pause", "End of trace")?;
+                    send_stopped_desc(&mut stdout, &state, "pause", "End of trace")?;
                 }
             }
             "stepOut" => {
@@ -1062,10 +1069,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 log_output(&mut stdout, log_enabled, &format!("stepOut ok={}", ok));
                 if ok {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped(&mut stdout, "step")?;
+                    send_stopped(&mut stdout, &state, "step")?;
                 } else {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped_desc(&mut stdout, "pause", "End of trace")?;
+                    send_stopped_desc(&mut stdout, &state, "pause", "End of trace")?;
                 }
             }
             // Rebuild the console after a rewind: the client clears it, then asks
@@ -1113,7 +1120,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 );
                 if ok {
                     sync_console(&mut stdout, &state, &mut emitted_upto)?;
-                    send_stopped(&mut stdout, "goto")?;
+                    send_stopped(&mut stdout, &state, "goto")?;
                 }
             }
             "disconnect" | "terminate" => {

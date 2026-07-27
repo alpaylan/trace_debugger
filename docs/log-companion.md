@@ -103,3 +103,16 @@ append-only and there is no clear request. So the adapter emits a
 `traceReplayOutput`, which replays the run up to the new position (capped at the
 most recent 500 records). A client that ignores the event keeps its previous
 text rather than duplicating anything.
+
+## Where the session is
+
+While a session is live, the record it is stopped on is highlighted in the log —
+the whole record, including the lines of a multi-line message — and scrolled into
+view, the way an editor marks the current line in a source file. So the log tracks
+the debugger, and the jump command drives it back: the two directions of the same
+link.
+
+The adapter reports the position as `traceEventId` on each `stopped` event (DAP
+allows extra properties on an event body, and clients that don't know the field
+ignore it), so no extra round trip is needed. The extension binary-searches the
+log for that id, which keeps it cheap on a long trace.
