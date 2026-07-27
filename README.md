@@ -63,7 +63,47 @@ and expects a `launch` request with:
 { "command": "launch", "arguments": { "dbPath": "trace.db", "cwd": "/path/to/workspace" } }
 ```
 
-To use it in VS Code:
+### Using it on another project
+
+The adapter lives here, but the projects you debug don't — so install it once and
+every project can find it:
+
+```bash
+cargo install --path . --bin trace_dap     # -> ~/.cargo/bin/trace_dap
+```
+
+The extension looks for the adapter in `traceDebugger.adapterPath`, then the
+workspace's `target/{debug,release}`, then `~/.cargo/bin`, then `PATH`.
+(`~/.cargo/bin` is checked explicitly: a VS Code launched from the Dock doesn't
+inherit the shell `PATH`.)
+
+To capture traces from another Rust project, add the capture layer to it:
+
+```toml
+[dependencies]
+trace_debugger = { path = "/path/to/trace_debugger", default-features = false }
+tracing = "0.1"
+```
+
+`default-features = false` takes only the capture layer, without the web/collector
+tooling's dependencies. Then route a module's existing prints through the tracer
+with a single line — the call sites don't change, and they gain a file/line and a
+call stack:
+
+```rust
+use trace_debugger::tprintln as println;
+```
+
+In tests, install capture once per process and flush before the process exits
+(otherwise the last events are lost):
+
+```rust
+trace_debugger::init_once("myapp.db");
+// … exercise the code …
+trace_debugger::flush();
+```
+
+### Running the adapter from this repo
 
 1. Build the adapter once (faster than the `cargo run` fallback): `cargo build --bin trace_dap`
 2. Open the `vscode/trace-debugger` folder in VS Code and press **F5** ("Run Extension") to launch an Extension Development Host. (The extension is plain JavaScript — no build step.)

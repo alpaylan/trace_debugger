@@ -3,7 +3,34 @@
 const vscode = require('vscode');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const logview = require('./logview');
+
+/// Locate the `trace_dap` binary. The adapter usually lives outside the project
+/// being debugged — that's the point, any project can be traced — so looking only
+/// in the workspace's own target/ directory fails everywhere except the
+/// trace_debugger checkout itself.
+function findAdapter(root, configured) {
+  const exe = process.platform === 'win32' ? 'trace_dap.exe' : 'trace_dap';
+  const candidates = [];
+  if (configured) candidates.push(configured);
+  candidates.push(path.join(root, 'target', 'debug', exe));
+  candidates.push(path.join(root, 'target', 'release', exe));
+  // `cargo install` location. Checked explicitly because a GUI-launched VS Code
+  // does not inherit the shell PATH that would normally include it.
+  candidates.push(path.join(os.homedir(), '.cargo', 'bin', exe));
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (dir) candidates.push(path.join(dir, exe));
+  }
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      /* keep looking */
+    }
+  }
+  return null;
+}
 
 function workspaceRoot(folder) {
   if (folder && folder.uri) return folder.uri.fsPath;
@@ -43,24 +70,27 @@ function activate(context) {
       }
       const options = { cwd, env };
 
-      // 1) Explicit adapter path from settings.
-      let adapterPath = cfg.get('adapterPath');
-      // 2) Built debug binary in the workspace.
-      if (!adapterPath) {
-        const exe = process.platform === 'win32' ? 'trace_dap.exe' : 'trace_dap';
-        const built = path.join(root, 'target', 'debug', exe);
-        if (fs.existsSync(built)) adapterPath = built;
-      }
-      if (adapterPath && fs.existsSync(adapterPath)) {
+      const adapterPath = findAdapter(root, cfg.get('adapterPath'));
+      if (adapterPath) {
         return new vscode.DebugAdapterExecutable(adapterPath, [], options);
       }
 
-      // 3) Fall back to `cargo run` (slower on first launch while it builds).
-      return new vscode.DebugAdapterExecutable(
-        'cargo',
-        ['run', '--quiet', '--bin', 'trace_dap'],
-        options
+      // Only the trace_debugger checkout itself can build the adapter; in any
+      // other project `cargo run --bin trace_dap` fails with "no bin target".
+      if (fs.existsSync(path.join(root, 'src', 'bin', 'trace_dap.rs'))) {
+        return new vscode.DebugAdapterExecutable(
+          'cargo',
+          ['run', '--quiet', '--bin', 'trace_dap'],
+          options
+        );
+      }
+
+      vscode.window.showErrorMessage(
+        'Could not find the trace_dap adapter. Install it with ' +
+          '`cargo install --path <trace_debugger> --bin trace_dap`, ' +
+          'or set traceDebugger.adapterPath.'
       );
+      return null;
     }
   };
   context.subscriptions.push(
