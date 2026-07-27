@@ -23,7 +23,9 @@ the [storage schema](../schema/README.md); consumers are unchanged.
 ## Messages
 
 Every object has a string discriminator `t`. Unknown `t` values MUST be ignored
-(forward compatibility). Timestamps are unix **nanoseconds, UTC** (`ts`). Span ids
+(forward compatibility). Timestamps are unix **nanoseconds, UTC** (`ts`) — a JSON
+number, or a **decimal string** when the value exceeds the language's safe integer
+range (JS, and OTLP/JSON, use strings). Span ids
 (`span`, `parent`) are **session-local** unsigned integers assigned by the SDK — a
 per-process monotonic counter is enough; the daemon makes them globally unique.
 

@@ -173,7 +173,8 @@ Phasing:
    pipeline flows through the daemon into schema v1, and the **unchanged** DAP adapter
    reconstructs its call stack — proving the consumers are language-agnostic.
 4. ✅ Add the **OTLP bridge** (`src/bin/otlp_bridge.rs`) for breadth.
-5. Add **Node** and **Go** collectors.
+5. ✅ **Node** collector (`collectors/node/`, AsyncLocalStorage spans, stack-based
+   location); **Go** still to do.
 
 ## Where prints fit
 

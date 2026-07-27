@@ -51,10 +51,12 @@ enum Msg {
         module: Option<String>,
         #[serde(default)]
         fields: Value,
+        #[serde(deserialize_with = "de_nanos")]
         ts: i64,
     },
     SpanClose {
         span: i64,
+        #[serde(deserialize_with = "de_nanos")]
         ts: i64,
     },
     Event {
@@ -66,6 +68,7 @@ enum Msg {
         module: Option<String>,
         #[serde(default)]
         fields: Value,
+        #[serde(deserialize_with = "de_nanos")]
         ts: i64,
     },
     #[serde(other)]
@@ -74,6 +77,15 @@ enum Msg {
 
 fn fields_json(v: &Value) -> String {
     if v.is_null() { "{}".to_string() } else { v.to_string() }
+}
+
+/// Accept a nanosecond timestamp as a JSON number OR a decimal string. int64
+/// nanos exceed JS's safe-integer range, so JS SDKs (and OTLP/JSON) send strings.
+fn de_nanos<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0))
 }
 
 /// The single SQLite writer. Owns the connection and the session-local -> global

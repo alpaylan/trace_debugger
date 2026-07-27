@@ -212,8 +212,9 @@ SDKs can feed the same tools. Example — a Python trace, debuggable by the same
 
 ```bash
 cargo run --bin collector -- --db py.db --socket /tmp/trace.sock &
-TRACE_COLLECTOR_SOCK=/tmp/trace.sock python3 collectors/python/demo.py
-# then open py.db in the debugger or web UI
+TRACE_COLLECTOR_SOCK=/tmp/trace.sock python3 collectors/python/demo.py   # or:
+TRACE_COLLECTOR_SOCK=/tmp/trace.sock node   collectors/node/demo.js
+# then open the trace in the debugger or web UI
 ```
 
 Or skip bespoke SDKs entirely: `src/bin/otlp_bridge.rs` is an **OpenTelemetry**
