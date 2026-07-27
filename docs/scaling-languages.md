@@ -88,7 +88,10 @@ Each language has an idiomatic hook that already carries most of what we need:
 Notably, Python/Go/Node logging frameworks expose file+line for free, so their
 collectors are small.
 
-## Step 4 — Two integration architectures
+## Step 4 — Two integration architectures  ✅ *decided: B*
+
+Chosen: **B (collector daemon + wire protocol)**. The NDJSON contract is frozen in
+[`wire-format-v1.md`](wire-format-v1.md).
 
 **A. Direct SQLite writer per language.** Each SDK opens the SQLite file and writes
 rows, like Rust does today.
@@ -156,9 +159,11 @@ spans↔spans mapping needs care; sampling; heavier to stand up than a
 Phasing:
 
 1. ✅ Extract & document **schema v1** + `meta`; add version checks in the consumers.
-2. Pick the architecture (recommend **B**) and freeze the JSON-lines wire format.
+2. ✅ Pick the architecture (**B**) and freeze the JSON-lines wire format
+   ([`wire-format-v1.md`](wire-format-v1.md)).
 3. Ship the **Python** collector first — highest demand, and `logging.Handler` gives
-   location + prints almost for free. Prove the consumers need no changes.
+   location + prints almost for free. Prove the consumers need no changes. (Needs the
+   `trace-collector` daemon that ingests the wire format and writes schema v1.)
 4. Add the **OTLP bridge** for breadth.
 5. Add **Node** and **Go** collectors.
 
