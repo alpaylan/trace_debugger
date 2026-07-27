@@ -66,6 +66,26 @@ fn one_line(s: &str) -> String {
     }
 }
 
+/// How much of a message to keep on a log line before summarising.
+const LOG_MESSAGE_WIDTH: usize = 200;
+
+/// Summarise a message for the log line. Multi-line output (a rendered board, a
+/// pretty-printed struct) would otherwise become one unreadable escaped blob, so
+/// the log keeps the first line — usually the label the value was printed under —
+/// and marks that there is more. The database always holds the full text, which
+/// is what the debugger and web UI show.
+fn log_message(s: &str) -> String {
+    let mut first = s.lines().next().unwrap_or("").trim_end().to_string();
+    let truncated = first.chars().count() > LOG_MESSAGE_WIDTH;
+    if truncated {
+        first = first.chars().take(LOG_MESSAGE_WIDTH).collect();
+    }
+    if truncated || s.lines().count() > 1 {
+        first.push_str(" …");
+    }
+    one_line(&first)
+}
+
 /// Render `fields_json` as `k=v` pairs (the `message` key duplicates the message).
 fn inline_fields(fields_json: &str) -> String {
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(fields_json)
@@ -108,7 +128,7 @@ pub fn format_log_line(
         (Some(f), None) => f.to_string(),
         _ => "-".to_string(),
     };
-    let mut s = format!("{ts}  {level:<5}  {loc}  {}", one_line(message));
+    let mut s = format!("{ts}  {level:<5}  {loc}  {}", log_message(message));
     let fields = inline_fields(fields_json);
     if !fields.is_empty() {
         s.push_str("  ");
