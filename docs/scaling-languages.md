@@ -111,7 +111,14 @@ Recommendation: **B**. It de-duplicates the tricky bits and lets the existing Ru
 `tracing` layer become just another thin client. Define one JSON-lines event format
 as the wire contract (mirrors the schema).
 
-## Step 5 — The big lever: an OpenTelemetry bridge
+## Step 5 — The big lever: an OpenTelemetry bridge  ✅ *implemented*
+
+Done: `src/bin/otlp_bridge.rs` is an OTLP/HTTP (JSON) receiver (`/v1/traces`,
+`/v1/logs`) that maps OTel spans + logs to schema v1 — source location from the
+`code.*` attributes, spans/logs correlated by trace/span id. Verified: posted OTLP
+traces + logs, and the unchanged DAP adapter reconstructs the call stack. (Scope:
+JSON encoding; gRPC/protobuf is a follow-up.)
+
 
 OpenTelemetry already defines cross-language **spans + logs** with attributes and the
 `code.filepath` / `code.lineno` / `code.function` semantic conventions, and every
@@ -165,7 +172,7 @@ Phasing:
    **Python** collector (`collectors/python/`). Verified end-to-end: a Python order
    pipeline flows through the daemon into schema v1, and the **unchanged** DAP adapter
    reconstructs its call stack — proving the consumers are language-agnostic.
-4. Add the **OTLP bridge** for breadth.
+4. ✅ Add the **OTLP bridge** (`src/bin/otlp_bridge.rs`) for breadth.
 5. Add **Node** and **Go** collectors.
 
 ## Where prints fit

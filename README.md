@@ -216,6 +216,14 @@ TRACE_COLLECTOR_SOCK=/tmp/trace.sock python3 collectors/python/demo.py
 # then open py.db in the debugger or web UI
 ```
 
+Or skip bespoke SDKs entirely: `src/bin/otlp_bridge.rs` is an **OpenTelemetry**
+(OTLP/HTTP JSON) receiver, so any OTel-instrumented app in any language feeds the
+same tools — point its exporter at `http://localhost:4318`:
+
+```bash
+cargo run --bin otlp_bridge -- --db otel.db --port 4318
+```
+
 ## Next steps (nice-to-haves)
 
 - Parse a tiny query DSL → SQL (e.g., `order_id=5742 and level>=info`).
