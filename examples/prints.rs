@@ -1,7 +1,7 @@
 //! Demonstrate breakpointable `println!`s via `tprintln!`.
 //!
 //!   cargo run --example prints -- prints.db
-use std::{thread, time::Duration};
+
 use trace_debugger::tprintln;
 use tracing::{info, instrument};
 
@@ -21,6 +21,6 @@ fn main() {
     }
     tprintln!("done at top level");
 
-    thread::sleep(Duration::from_millis(300));
+    trace_debugger::flush();
     println!("wrote trace to {path}");
 }

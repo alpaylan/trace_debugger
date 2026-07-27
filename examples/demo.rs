@@ -6,6 +6,7 @@
 //! Pace it for filming with DEMO_DELAY_MS (default 350):
 //!
 //!   DEMO_DELAY_MS=600 cargo run --example demo -- demo.db
+
 use std::{thread, time::Duration};
 use trace_debugger::tprintln;
 use tracing::{info, instrument, warn};
@@ -85,7 +86,7 @@ fn main() {
         process_order(id);
     }
 
-    // Let the async writer drain before the process exits.
-    thread::sleep(Duration::from_millis(500));
+    // Wait for the writer to drain before exiting, or the tail is lost.
+    trace_debugger::flush();
     println!("\nwrote trace to {path}");
 }

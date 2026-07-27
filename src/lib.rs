@@ -219,6 +219,9 @@ enum Msg {
         fields: serde_json::Value,
         ts_ns: i64,
     },
+    /// Barrier: the writer acks once it reaches this message, which (the channel
+    /// being FIFO) means everything sent before it has been written.
+    Flush(Sender<()>),
 }
 
 impl TraceLayer {
@@ -317,6 +320,9 @@ impl TraceLayer {
                             &message,
                             &fields_str,
                         )?;
+                    }
+                    Msg::Flush(ack) => {
+                        let _ = ack.send(());
                     }
                 }
             }
@@ -480,6 +486,36 @@ pub fn init_tracing_to_sqlite(
     let subscriber = tracing_subscriber::registry().with(layer);
     tracing::subscriber::set_global_default(subscriber).expect("set global subscriber");
     Ok(handle)
+}
+
+/// Keeps the writer thread alive for the process when using [`init_once`].
+static WRITER: OnceLock<thread::JoinHandle<Result<(), TraceError>>> = OnceLock::new();
+static INIT: OnceLock<()> = OnceLock::new();
+
+/// Install the tracer once per process; later calls are no-ops.
+///
+/// The global subscriber can only be set once, but a test binary runs every test
+/// in one process — so each test can call this and only the first one installs.
+/// Pair with [`flush`] before a test ends, or trailing events are lost when the
+/// process exits.
+pub fn init_once(db_path: &str) {
+    INIT.get_or_init(|| match init_tracing_to_sqlite(db_path) {
+        Ok(handle) => {
+            let _ = WRITER.set(handle);
+        }
+        Err(e) => eprintln!("trace_debugger: could not initialize tracing: {e}"),
+    });
+}
+
+/// Wait until everything recorded so far has been written to the database and
+/// log. Events are written on a background thread, so without this a process
+/// that exits promptly (notably a test) can lose its last events.
+pub fn flush() {
+    let Some(tx) = PRINT_SINK.get() else { return };
+    let (ack_tx, ack_rx) = bounded::<()>(1);
+    if tx.send(Msg::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
 }
 
 // ---------------------------------------------------------------------------

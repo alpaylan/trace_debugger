@@ -4,7 +4,7 @@
 //!   cargo run --example nested -- nested.db
 //!
 //! Then point the adapter or server at the produced database.
-use std::{thread, time::Duration};
+
 use tracing::{info, instrument};
 
 #[instrument]
@@ -37,8 +37,7 @@ fn main() {
     outer("first");
     outer("second");
 
-    // The writer runs on a background thread fed by a channel; give it a moment
-    // to drain before the process exits. (There is no explicit flush API yet.)
-    thread::sleep(Duration::from_millis(300));
+    // The writer runs on a background thread; wait for it to drain.
+    trace_debugger::flush();
     println!("wrote trace to {path}");
 }
