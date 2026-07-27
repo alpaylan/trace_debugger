@@ -1,0 +1,87 @@
+{
+  "name": "trace-debugger",
+  "displayName": "Trace Debugger",
+  "description": "Replay tracing traces recorded to SQLite through VS Code's debugger UI.",
+  "version": "0.1.0",
+  "publisher": "trace-debugger",
+  "engines": {
+    "vscode": "^1.66.0"
+  },
+  "categories": [
+    "Debuggers"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onDebugResolve:trace",
+    "onDebugDynamicConfigurations:trace"
+  ],
+  "contributes": {
+    "configuration": {
+      "title": "Trace Debugger",
+      "properties": {
+        "traceDebugger.adapterPath": {
+          "type": "string",
+          "default": "",
+          "description": "Absolute path to the trace_dap adapter binary. If empty, the extension uses target/debug/trace_dap, falling back to `cargo run --bin trace_dap`."
+        },
+        "traceDebugger.log": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable adapter logging (sets TRACE_DAP_LOG for the adapter process)."
+        },
+        "traceDebugger.logFile": {
+          "type": "string",
+          "default": "",
+          "description": "If set, the adapter appends logs to this file (relative paths are resolved against the workspace root)."
+        }
+      }
+    },
+    "debuggers": [
+      {
+        "type": "trace",
+        "label": "Trace Debugger",
+        "languages": [
+          "rust"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "dbPath": {
+                "type": "string",
+                "description": "Path to the SQLite trace database.",
+                "default": "${workspaceFolder}/trace.db"
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Workspace root used to resolve crate-relative source paths.",
+                "default": "${workspaceFolder}"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "trace",
+            "request": "launch",
+            "name": "Trace: Open trace.db",
+            "dbPath": "${workspaceFolder}/trace.db",
+            "cwd": "${workspaceFolder}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Trace: Open trace database",
+            "description": "Replay a SQLite trace database.",
+            "body": {
+              "type": "trace",
+              "request": "launch",
+              "name": "Trace: Open trace.db",
+              "dbPath": "^\"\\${workspaceFolder}/trace.db\"",
+              "cwd": "^\"\\${workspaceFolder}\""
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
