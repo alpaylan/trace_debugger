@@ -531,15 +531,30 @@ fn main() -> Result<(), Box<dyn Error>> {
                 // If launch didn't arrive (some clients send it later), try to initialize from env
                 if state.is_none() {
                     if let Ok(db_path) = std::env::var("TRACE_DB_PATH") {
-                        let conn = Connection::open(&db_path)?;
-                        let events = load_events(&conn)?;
-                        let spans = load_spans(&conn)?;
-                        state = Some(State::new(events, spans, cwd_string()));
-                        log_output(
-                            &mut stdout,
-                            log_enabled,
-                            &format!("configurationDone: loaded from TRACE_DB_PATH={}", db_path),
-                        );
+                        // Never `?` here: a bad or legacy database would exit the
+                        // adapter mid-session without answering this request, and
+                        // the client would hang waiting for the response.
+                        match Connection::open(&db_path).and_then(|conn| {
+                            let events = load_events(&conn)?;
+                            Ok((events, load_spans(&conn)?))
+                        }) {
+                            Ok((events, spans)) => {
+                                state = Some(State::new(events, spans, cwd_string()));
+                                log_output(
+                                    &mut stdout,
+                                    log_enabled,
+                                    &format!(
+                                        "configurationDone: loaded from TRACE_DB_PATH={}",
+                                        db_path
+                                    ),
+                                );
+                            }
+                            Err(e) => log_output(
+                                &mut stdout,
+                                log_enabled,
+                                &format!("configurationDone: load failed for {db_path}: {e:?}"),
+                            ),
+                        }
                     } else {
                         log_output(&mut stdout, log_enabled, "configurationDone: TRACE_DB_PATH not set");
                     }

@@ -323,14 +323,18 @@ impl TraceLayer {
             Ok(())
         });
 
-        // Expose the writer to the free-standing print-capture path (tprintln!),
-        // which has no access to the subscriber/layer instance.
+        // Expose the writer and the span map to the free-standing print-capture
+        // path (tprintln!), which has no access to the subscriber/layer instance.
+        // Sharing the map is what lets a captured print carry the span it was
+        // printed from, so prints get the same call stack as tracing events.
+        let map = Arc::new(Mutex::new(HashMap::new()));
         let _ = PRINT_SINK.set(tx.clone());
+        let _ = PRINT_SPANS.set(map.clone());
 
         Ok((
             Self {
                 tx,
-                map: Arc::new(Mutex::new(HashMap::new())),
+                map,
                 next_id: Arc::new(AtomicI64::new(1)),
             },
             handle,
@@ -491,6 +495,19 @@ pub fn init_tracing_to_sqlite(
 /// Writer handle for the print-capture path, set by `TraceLayer::new`.
 static PRINT_SINK: OnceLock<Sender<Msg>> = OnceLock::new();
 
+/// The layer's span::Id -> row id map, shared so a captured print can resolve the
+/// span it was printed from (see `current_span_row_id`).
+static PRINT_SPANS: OnceLock<Arc<Mutex<HashMap<span::Id, i64>>>> = OnceLock::new();
+
+/// Row id of the span currently in scope, if any — the same span a `tracing`
+/// event emitted here would be attributed to.
+fn current_span_row_id() -> Option<i64> {
+    let id = tracing::Span::current().id()?;
+    let map = PRINT_SPANS.get()?;
+    let guard = map.lock();
+    guard.get(&id).copied()
+}
+
 /// Record a captured print as an event at the caller's source location.
 /// No-op if tracing hasn't been initialized (so `tprintln!` degrades to a plain
 /// `println!` when there's no database to write to).
@@ -499,7 +516,7 @@ pub fn capture_print(args: std::fmt::Arguments<'_>) {
     let Some(tx) = PRINT_SINK.get() else { return };
     let loc = std::panic::Location::caller();
     let _ = tx.send(Msg::Event {
-        span_id: None,
+        span_id: current_span_row_id(),
         level: "PRINT".to_string(),
         message: args.to_string(),
         file: Some(loc.file().to_string()),

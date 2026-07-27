@@ -156,22 +156,32 @@ export default function App() {
     if (selectedIdx == null) return;
     const next = selectedIdx + 1;
     if (next < items.length) { selectByIndex(next); return; }
-    if (hasMore) { await loadMore(); setSelectedIdx((i) => (i == null ? i : i + 1)); }
+    if (!hasMore) return;
+    // Past the loaded page: fetch the next one and select from *that* list.
+    // (Using selectByIndex here would read the pre-fetch `items` and leave
+    // `selected` behind, so the detail panes and highlight wouldn't move.)
+    const res = await fetchEvents({ q: q.trim() || undefined, offset: items.length, limit: PAGE });
+    const list = items.concat(res.items);
+    commit(list, res.items.length === PAGE, next);
   }
+
+  const breakpointCount = Object.values(breakpoints).reduce((n, s) => n + s.size, 0);
 
   // Continue forward to the next breakpoint, paging through the server as needed.
   async function continueToNextBreakpoint() {
-    if (selectedIdx == null) return;
+    if (selectedIdx == null || breakpointCount === 0) return;
     let list = items;
     let more = hasMore;
     let i = selectedIdx + 1;
-    // Cap total scanned so a stray "Continue" can't page through millions of rows.
-    const cap = 200_000;
+    setStatus('Running…');
+    // Bound the scan so a Continue that never hits can't page a whole trace.
+    const cap = selectedIdx + 200_000;
     while (i < cap) {
       for (; i < list.length; i++) {
         const ev = list[i];
         if (ev.file && ev.line != null && breakpoints[ev.file]?.has(ev.line)) {
           commit(list, more, i);
+          setStatus(`Stopped at ${ev.file}:${ev.line}`);
           return;
         }
       }
@@ -180,9 +190,10 @@ export default function App() {
       list = list.concat(res.items);
       more = res.items.length === PAGE;
     }
-    // No hit found; keep the extended list loaded so scrolling stays cheap.
+    // No hit: say so rather than appearing to do nothing, and keep what we loaded.
     setItems(list);
     setHasMore(more);
+    setStatus(more ? `No breakpoint hit in ${list.length} events` : 'No breakpoint hit');
   }
 
   function toggleBreakpoint(path: string, line: number) {
@@ -204,7 +215,11 @@ export default function App() {
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
             <button onClick={stepPrev} disabled={selectedIdx == null || selectedIdx <= 0}>Step ◀</button>
             <button onClick={stepNext} disabled={selectedIdx == null || ((selectedIdx + 1) >= items.length && !hasMore)}>Step ▶</button>
-            <button onClick={continueToNextBreakpoint} disabled={selectedIdx == null}>Continue</button>
+            <button
+              onClick={continueToNextBreakpoint}
+              disabled={selectedIdx == null || breakpointCount === 0}
+              title={breakpointCount === 0 ? 'Set a breakpoint in the gutter first' : 'Continue to next breakpoint'}
+            >Continue</button>
           </div>
         </div>
         <div style={{ padding: 8, borderBottom: '1px solid #f3f3f3', color: '#666', fontSize: 12 }}>

@@ -81,9 +81,21 @@ function span(name, fn, fields = {}) {
   }
 }
 
+// Map common logger level names onto the schema's normalized set, so Node events
+// compare equal to the other collectors' (the schema declares `level` normalized).
+const LEVELS = {
+  TRACE: 'TRACE', VERBOSE: 'TRACE',
+  DEBUG: 'DEBUG',
+  INFO: 'INFO', LOG: 'INFO',
+  WARN: 'WARN', WARNING: 'WARN',
+  ERROR: 'ERROR', ERR: 'ERROR', FATAL: 'ERROR',
+  PRINT: 'PRINT',
+};
+const normalizeLevel = (level) => LEVELS[String(level).toUpperCase()] || 'INFO';
+
 function event(level, message, fields = {}) {
   const [file, line] = locOf(2);
-  send({ t: 'event', span: als.getStore() ?? null, level, message, file, line, module: null, fields, ts: nowNs() });
+  send({ t: 'event', span: als.getStore() ?? null, level: normalizeLevel(level), message, file, line, module: null, fields, ts: nowNs() });
 }
 
 // Like console.log, but also recorded as a breakpointable PRINT event.

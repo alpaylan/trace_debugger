@@ -28,12 +28,18 @@ struct Args {
     /// Optional static dir to serve (e.g., web/dist)
     #[arg(long)]
     static_dir: Option<PathBuf>,
+    /// Root that source files are resolved under and confined to. Defaults to
+    /// the trace's `meta.source_root`, else the current directory.
+    #[arg(long)]
+    source_root: Option<PathBuf>,
 }
 
 #[derive(Clone)]
 struct AppState {
     db_path: Arc<String>,
     fts_enabled: bool,
+    /// Canonicalized jail for /api/source. Requests may not escape it.
+    source_root: Arc<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -172,19 +178,16 @@ fn ensure_search_index(db_path: &str) -> bool {
         return false;
     }
 
-    let in_sync = conn
-        .query_row(
-            "SELECT (SELECT COUNT(*) FROM events_fts) = (SELECT COUNT(*) FROM events)",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        == 1;
-    if !in_sync {
-        if let Err(e) = conn.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')", []) {
-            eprintln!("search index disabled (fts rebuild failed): {e}");
-            return false;
-        }
+    // Always rebuild at startup. The triggers above only index rows written from
+    // now on, so a trace recorded before the server started would otherwise never
+    // be indexed — and its emptiness cannot be detected by counting rows: for an
+    // external-content FTS5 table, `COUNT(*) FROM events_fts` reports the content
+    // table's row count regardless of what is actually indexed, so the obvious
+    // "is it in sync?" guard is always true and silently skips the backfill,
+    // leaving every search returning nothing.
+    if let Err(e) = conn.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')", []) {
+        eprintln!("search index disabled (fts rebuild failed): {e}");
+        return false;
     }
 
     true
@@ -327,10 +330,30 @@ struct SourceQuery {
     path: String,
 }
 
+/// Resolve a requested source path inside `root`, refusing anything that escapes
+/// it. Events store paths relative to the trace's `source_root`, so relative
+/// requests join the root (which is also what makes lookup work when the server
+/// runs from a different directory than the traced program). Absolute requests
+/// are allowed only if they already live under the root. Both are canonicalized
+/// before the check so `..` and symlinks cannot break out.
+fn resolve_source(root: &std::path::Path, requested: &str) -> Option<PathBuf> {
+    let candidate = {
+        let p = std::path::Path::new(requested);
+        if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
+    };
+    let real = candidate.canonicalize().ok()?;
+    real.starts_with(root).then_some(real)
+}
+
 async fn get_source(
+    State(state): State<AppState>,
     Query(q): Query<SourceQuery>,
 ) -> Result<Json<SourceResponse>, (StatusCode, String)> {
-    let content = std::fs::read_to_string(&q.path)
+    let path = resolve_source(state.source_root.as_ref(), &q.path).ok_or((
+        StatusCode::NOT_FOUND,
+        "source not found under the trace's source root".to_string(),
+    ))?;
+    let content = std::fs::read_to_string(&path)
         .map_err(|e| (StatusCode::NOT_FOUND, format!("read source error: {e}")))?;
     let lines = content.lines().map(|s| s.to_string()).collect::<Vec<_>>();
     Ok(Json(SourceResponse {
@@ -359,13 +382,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     check_schema(&args.db_path);
     let fts_enabled = ensure_search_index(&args.db_path);
+
+    // Source lookups are confined to this root: the flag if given, else the
+    // trace's recorded source_root (so paths resolve even when the server runs
+    // from a different directory than the traced program), else the cwd.
+    let source_root = args
+        .source_root
+        .clone()
+        .or_else(|| {
+            Connection::open(&args.db_path)
+                .ok()
+                .and_then(|c| trace_debugger::read_meta(&c, "source_root"))
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let source_root = source_root.canonicalize().unwrap_or(source_root);
+
     let state = AppState {
         db_path: Arc::new(args.db_path.clone()),
         fts_enabled,
+        source_root: Arc::new(source_root.clone()),
     };
 
+    // The UI is served same-origin (static dir, or Vite's dev proxy), so no
+    // cross-origin access is needed. A wildcard here would let any page the user
+    // has open read this server's responses — including source file contents.
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin([
+            "http://localhost:5173".parse().unwrap(),
+            "http://127.0.0.1:5173".parse().unwrap(),
+        ])
         .allow_methods(Any)
         .allow_headers(Any);
 
