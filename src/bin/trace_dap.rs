@@ -400,6 +400,47 @@ fn send_event<W: Write>(out: &mut W, event: &str, body: Value) -> io::Result<()>
     proto::write(out, &proto::event(event, body))
 }
 
+/// Replay the current record's text into the Debug Console.
+///
+/// This is what the program printed, so it belongs in the console the way a live
+/// debuggee's output would — and it's the only place a multi-line message (a
+/// rendered board, a pretty-printed struct) renders with its line breaks intact:
+/// stack frame names and variable values are single-line in the UI.
+///
+/// `source`/`line` make each console line clickable back to the code.
+/// (Adapter *diagnostics* still never come here — those go to stderr; writing
+/// them to the protocol stream is what once desynced the client.)
+fn send_current_output<W: Write>(out: &mut W, state: &Option<State>) -> io::Result<()> {
+    let Some(s) = state.as_ref() else {
+        return Ok(());
+    };
+    let Some(ev) = s.current() else {
+        return Ok(());
+    };
+    let category = match ev.level.as_str() {
+        "PRINT" => "stdout",
+        "ERROR" | "WARN" => "stderr",
+        _ => "console",
+    };
+    let mut text = ev.message.clone();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let mut body = json!({ "category": category, "output": text });
+    if let Some(f) = ev.file.as_deref().filter(|f| !f.is_empty()) {
+        let path = abs_path(&s.cwd, f);
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .map(|x| x.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        body["source"] = json!({ "name": name, "path": path });
+        if let Some(l) = ev.line {
+            body["line"] = json!(l);
+        }
+    }
+    send_event(out, "output", body)
+}
+
 fn send_stopped<W: Write>(out: &mut W, reason: &str) -> io::Result<()> {
     send_event(
         out,
@@ -627,6 +668,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 // Now pause immediately so UI can display frames/variables
                 if !stopped_once {
+                    send_current_output(&mut stdout, &state)?;
                     send_stopped(&mut stdout, "entry")?;
                     stopped_once = true;
                 }
@@ -765,12 +807,39 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .and_then(|s| s.var_refs.get(&vars_ref))
                     .cloned()
                     .unwrap_or_default();
-                let variables: Vec<Value> = vars
-					.into_iter()
-					.map(|(name, value)| {
-						json!({"name": name, "value": value, "variablesReference": 0})
-					})
-					.collect();
+                // A variable's value renders on one line in the UI, so a
+                // multi-line value (a rendered board, a pretty-printed struct)
+                // would be unreadable. Give those children — one per line — so
+                // the value can be expanded and read in place.
+                let mut variables: Vec<Value> = Vec::with_capacity(vars.len());
+                for (name, value) in vars {
+                    let lines: Vec<&str> = value.lines().collect();
+                    let child_ref = if lines.len() > 1 {
+                        state
+                            .as_mut()
+                            .map(|s| {
+                                let children = lines
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, l)| (format!("[{i}]"), l.to_string()))
+                                    .collect::<Vec<_>>();
+                                s.alloc_vars(children)
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let summary = if lines.len() > 1 {
+                        format!("{} ⏎ ({} lines)", lines.first().copied().unwrap_or(""), lines.len())
+                    } else {
+                        value
+                    };
+                    variables.push(json!({
+                        "name": name,
+                        "value": summary,
+                        "variablesReference": child_ref,
+                    }));
+                }
                 send_response(&mut stdout, req.seq, "variables", true, None, Some(json!({"variables": variables})))?;
             }
              "setExceptionBreakpoints" => {
@@ -794,7 +863,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                                          // Immediately report stopped so client can query stack/vars,
                                          // even if configurationDone hasn't been seen yet.
                                          if !stopped_once {
-                                             send_stopped(&mut stdout, "entry")?;
+                                             send_current_output(&mut stdout, &state)?;
+                    send_stopped(&mut stdout, "entry")?;
                                              stopped_once = true;
                                          }
                                      }
@@ -875,11 +945,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 // recording, and you can step back out of it. Park on the last
                 // event and stay live — the user ends the session with Stop.
                 if stop.is_some() {
+                    send_current_output(&mut stdout, &state)?;
                     send_stopped(&mut stdout, "breakpoint")?;
                 } else {
                     if let Some(s) = state.as_mut() {
                         s.goto_end();
                     }
+                    send_current_output(&mut stdout, &state)?;
                     send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
             }
@@ -888,8 +960,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 send_response(&mut stdout, req.seq, "next", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("next ok={}", ok));
                 if ok {
+                    send_current_output(&mut stdout, &state)?;
                     send_stopped(&mut stdout, "step")?;
                 } else {
+                    send_current_output(&mut stdout, &state)?;
                     send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
             }
@@ -901,7 +975,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let ok = state.as_mut().map(|s| s.step_back()).unwrap_or(false);
                 send_response(&mut stdout, req.seq, "stepBack", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepBack ok={}", ok));
-                send_stopped(&mut stdout, "step")?;
+                send_current_output(&mut stdout, &state)?;
+                    send_stopped(&mut stdout, "step")?;
             }
             "reverseContinue" => {
                 let stop = state
@@ -920,6 +995,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     log_enabled,
                     &format!("reverseContinue stop_at={:?}", stop),
                 );
+                send_current_output(&mut stdout, &state)?;
                 send_stopped(
                     &mut stdout,
                     if stop.is_some() { "breakpoint" } else { "step" },
@@ -930,8 +1006,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 send_response(&mut stdout, req.seq, "stepIn", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepIn ok={}", ok));
                 if ok {
+                    send_current_output(&mut stdout, &state)?;
                     send_stopped(&mut stdout, "step")?;
                 } else {
+                    send_current_output(&mut stdout, &state)?;
                     send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
             }
@@ -940,8 +1018,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 send_response(&mut stdout, req.seq, "stepOut", true, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepOut ok={}", ok));
                 if ok {
+                    send_current_output(&mut stdout, &state)?;
                     send_stopped(&mut stdout, "step")?;
                 } else {
+                    send_current_output(&mut stdout, &state)?;
                     send_stopped_desc(&mut stdout, "pause", "End of trace")?;
                 }
             }
@@ -968,6 +1048,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &format!("traceGoto event_id={event_id:?} ok={ok}"),
                 );
                 if ok {
+                    send_current_output(&mut stdout, &state)?;
                     send_stopped(&mut stdout, "goto")?;
                 }
             }

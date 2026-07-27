@@ -125,7 +125,12 @@ The adapter supports:
   moving the cursor; reaching the start leaves the session alive (unlike running
   off the end) so you can step forward again.
 - setBreakpoints (by file:line; absolute and crate-relative paths both match)
-- continue (jumps to next matching breakpoint; terminates if none)
+- continue (jumps to next matching breakpoint; parks at the end otherwise)
+- **replayed program output** — each stop writes the record's text to the Debug
+  Console (`stdout`/`stderr` by level, with a clickable source link), which is
+  where multi-line output renders with its line breaks intact. Multi-line
+  variable values are expandable line by line in the Variables panel, since the
+  UI renders a value on one line.
 
 All outgoing messages are built in one place (the `proto` module in
 `src/bin/trace_dap.rs`) so field names/casing can't drift per call site.
