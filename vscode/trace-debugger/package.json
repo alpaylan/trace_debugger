@@ -59,6 +59,11 @@
           "type": "string",
           "default": "",
           "description": "If set, the adapter appends logs to this file (relative paths are resolved against the workspace root)."
+        },
+        "traceDebugger.autoStartFromLog": {
+          "type": "boolean",
+          "default": true,
+          "description": "When jumping from a trace log line with no debug session running, start one automatically on the log's sibling database (demo.log -> demo.db)."
         }
       }
     },

@@ -123,6 +123,83 @@ function decorate(editor) {
   }
 }
 
+/// The database a log belongs to: `demo.log` -> `demo.db` (the writers derive the
+/// log path from the database path the same way).
+function siblingDb(logUri) {
+  const db = logUri.fsPath.replace(/\.log$/, '.db');
+  return fs.existsSync(db) ? db : null;
+}
+
+/// Get a running trace session, starting one on the log's own database if there
+/// isn't one. Returns null if we can't (no sibling database, or start failed).
+async function ensureSession(doc) {
+  const active = vscode.debug.activeDebugSession;
+  const dbPath = siblingDb(doc.uri);
+
+  if (active && active.type === 'trace') {
+    // Guard against jumping in a session that's replaying a *different* trace:
+    // event ids are per-database, so that would silently land on the wrong event.
+    const sessionDb = active.configuration && active.configuration.dbPath;
+    if (dbPath && sessionDb && path.resolve(sessionDb) !== path.resolve(dbPath)) {
+      const restart = 'Debug This Trace';
+      const pick = await vscode.window.showWarningMessage(
+        `The running session is replaying ${path.basename(sessionDb)}, but this log is ${path.basename(dbPath)}.`,
+        restart
+      );
+      if (pick !== restart) return null;
+      await vscode.debug.stopDebugging(active);
+    } else {
+      return active;
+    }
+  }
+
+  if (!vscode.workspace.getConfiguration('traceDebugger').get('autoStartFromLog', true)) {
+    return null;
+  }
+  if (!dbPath) {
+    vscode.window.showWarningMessage(
+      `No trace database beside this log (expected ${path.basename(doc.uri.fsPath).replace(/\.log$/, '.db')}).`
+    );
+    return null;
+  }
+
+  const folder = vscode.workspace.getWorkspaceFolder(doc.uri);
+  const cwd = folder ? folder.uri.fsPath : path.dirname(dbPath);
+  const started = await vscode.debug.startDebugging(folder, {
+    type: 'trace',
+    request: 'launch',
+    name: `Trace: ${path.basename(dbPath)}`,
+    dbPath,
+    cwd,
+  });
+  if (!started) return null;
+
+  // startDebugging resolves once the session is starting; wait for it to appear.
+  for (let i = 0; i < 40; i++) {
+    const s = vscode.debug.activeDebugSession;
+    if (s && s.type === 'trace') return s;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return null;
+}
+
+/// Ask the adapter to move to an event. A freshly started session may not have
+/// finished configuring, so retry briefly rather than failing the first attempt.
+async function jumpTo(session, eventId) {
+  let lastErr;
+  for (let i = 0; i < 20; i++) {
+    try {
+      await session.customRequest('traceGoto', { eventId });
+      return true;
+    } catch (e) {
+      lastErr = e;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  vscode.window.showErrorMessage(`Could not jump to event ${eventId}: ${lastErr}`);
+  return false;
+}
+
 function activate(context) {
   // F12 / ctrl-click on a log line -> the source that emitted it.
   context.subscriptions.push(
@@ -166,23 +243,11 @@ function activate(context) {
         vscode.window.showWarningMessage('Not a trace log line.');
         return;
       }
-      // The jump needs a *running* session — this drives the live debuggee, it
-      // doesn't start one. Offer to start it rather than just complaining.
-      const session = vscode.debug.activeDebugSession;
-      if (!session || session.type !== 'trace') {
-        const start = 'Start Debugging';
-        const pick = await vscode.window.showWarningMessage(
-          'No Trace debug session is running — start one to jump to this event.',
-          start
-        );
-        if (pick === start) await vscode.commands.executeCommand('workbench.action.debug.start');
-        return;
-      }
-      try {
-        await session.customRequest('traceGoto', { eventId: lineNo + 1 });
-      } catch (e) {
-        vscode.window.showErrorMessage(`Could not jump to that event: ${e}`);
-      }
+      // No session? Start one on this log's own database — the log and the
+      // database are siblings, so we know exactly which trace to replay.
+      const session = await ensureSession(editor.document);
+      if (!session) return;
+      await jumpTo(session, lineNo + 1);
     })
   );
 

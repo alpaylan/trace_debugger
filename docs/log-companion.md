@@ -65,6 +65,13 @@ It moves the session to that event and emits `stopped`, so the call stack,
 variables, and current line all follow. With line N == event id N, "jump the
 debugger to this log line" is just the cursor's line number.
 
+**No session needed to start.** Because a log and its database are siblings
+(`demo.log` ↔ `demo.db`), jumping with nothing running starts a session on that
+exact trace — no launch configuration required. Disable with
+`traceDebugger.autoStartFromLog`. If a session is already replaying a *different*
+database, the jump asks first rather than landing on the wrong event (ids are
+per-database).
+
 ## Path
 
 `trace.db` → `trace.log` (the database path with its extension replaced). Generated
