@@ -174,10 +174,26 @@ pub fn format_log_line(
     s
 }
 
+/// Shorten a stored path for display. The database keeps absolute paths so that
+/// consumers are self-contained, but a log line repeating the full path is
+/// unreadable — so the log shows it relative to the source root, which is what a
+/// person (and the editor, resolving beside the log) wants to see.
+fn short_path(root: &str, file: &str) -> String {
+    if root.is_empty() {
+        return file.to_string();
+    }
+    match std::path::Path::new(file).strip_prefix(root) {
+        Ok(rel) => rel.to_string_lossy().into_owned(),
+        Err(_) => file.to_string(),
+    }
+}
+
 /// Appends one line per event to the companion `.log`, maintaining
 /// "line N == event id N".
 pub struct LogWriter {
     out: std::io::BufWriter<std::fs::File>,
+    /// Paths under this root are written relative to it.
+    root: String,
 }
 
 impl LogWriter {
@@ -186,6 +202,7 @@ impl LogWriter {
     /// invariant true when a database is reopened across runs.
     pub fn open(db_path: &str, conn: &Connection) -> Result<Self, TraceError> {
         use std::io::Write as _;
+        let root = read_meta(conn, "source_root").unwrap_or_default();
         let file = std::fs::File::create(log_path_for(db_path))?;
         let mut out = std::io::BufWriter::new(file);
         let mut stmt = conn.prepare(
@@ -207,15 +224,24 @@ impl LogWriter {
             let line: Option<i64> = r.get(4)?;
             let message: String = r.get(5)?;
             let fields: String = r.get(6)?;
+            let shown = file.as_deref().map(|f| short_path(&root, f));
             writeln!(
                 out,
                 "{}",
-                format_log_line(ts, &level, file.as_deref(), line, &message, &fields)
+                format_log_line(ts, &level, shown.as_deref(), line, &message, &fields)
             )?;
             expected = id + 1;
         }
         out.flush()?;
-        Ok(Self { out })
+        Ok(Self { out, root })
+    }
+
+    /// Set the root that log paths are shown relative to. The collector learns it
+    /// from a session's `hello`, which arrives after the log is opened.
+    pub fn set_root(&mut self, root: &str) {
+        if self.root.is_empty() {
+            self.root = root.to_string();
+        }
     }
 
     /// Append the line for the event just inserted. Flushed per line so the log
@@ -230,10 +256,11 @@ impl LogWriter {
         fields_json: &str,
     ) -> std::io::Result<()> {
         use std::io::Write as _;
+        let shown = file.map(|f| short_path(&self.root, f));
         writeln!(
             self.out,
             "{}",
-            format_log_line(ts_ns, level, file, line, message, fields_json)
+            format_log_line(ts_ns, level, shown.as_deref(), line, message, fields_json)
         )?;
         self.out.flush()
     }

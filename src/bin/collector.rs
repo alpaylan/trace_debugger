@@ -157,6 +157,7 @@ fn writer_loop(db: &str, rx: Receiver<(u64, Msg)>) -> rusqlite::Result<()> {
         match msg {
             Msg::Hello { schema_version, producer, source_root } => {
                 if let Some(root) = source_root.clone() {
+                    log.set_root(&root);
                     roots.insert(session, root);
                 }
                 if !meta_written {
