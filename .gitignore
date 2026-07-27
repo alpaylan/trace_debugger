@@ -8,3 +8,6 @@ web/dist
 **/*.db
 **/*.db-shm
 **/*.db-wal
+
+# packaged extension (build artifact)
+*.vsix

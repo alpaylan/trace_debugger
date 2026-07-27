@@ -206,6 +206,16 @@ contract: [`schema/schema_v1.sql`](schema/schema_v1.sql) +
 [`schema/README.md`](schema/README.md). See
 [`docs/scaling-languages.md`](docs/scaling-languages.md) for the full plan.
 
+A **collector daemon** (`src/bin/collector.rs`) ingests the NDJSON
+[wire format](docs/wire-format-v1.md) and writes schema v1, so thin per-language
+SDKs can feed the same tools. Example — a Python trace, debuggable by the same adapter:
+
+```bash
+cargo run --bin collector -- --db py.db --socket /tmp/trace.sock &
+TRACE_COLLECTOR_SOCK=/tmp/trace.sock python3 collectors/python/demo.py
+# then open py.db in the debugger or web UI
+```
+
 ## Next steps (nice-to-haves)
 
 - Parse a tiny query DSL → SQL (e.g., `order_id=5742 and level>=info`).

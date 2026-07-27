@@ -161,9 +161,10 @@ Phasing:
 1. ✅ Extract & document **schema v1** + `meta`; add version checks in the consumers.
 2. ✅ Pick the architecture (**B**) and freeze the JSON-lines wire format
    ([`wire-format-v1.md`](wire-format-v1.md)).
-3. Ship the **Python** collector first — highest demand, and `logging.Handler` gives
-   location + prints almost for free. Prove the consumers need no changes. (Needs the
-   `trace-collector` daemon that ingests the wire format and writes schema v1.)
+3. ✅ Build the `trace-collector` daemon (`src/bin/collector.rs`) and ship the
+   **Python** collector (`collectors/python/`). Verified end-to-end: a Python order
+   pipeline flows through the daemon into schema v1, and the **unchanged** DAP adapter
+   reconstructs its call stack — proving the consumers are language-agnostic.
 4. Add the **OTLP bridge** for breadth.
 5. Add **Node** and **Go** collectors.
 
