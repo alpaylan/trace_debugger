@@ -2,7 +2,9 @@
 
 web/node_modules
 web/dist
-.vscode
+/.vscode
 
 **/*.log
 **/*.db
+**/*.db-shm
+**/*.db-wal

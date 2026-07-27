@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
@@ -40,6 +40,39 @@ fn load_events(conn: &Connection) -> rusqlite::Result<Vec<EventRow>> {
     Ok(rows)
 }
 
+#[derive(Debug, Clone)]
+struct SpanRow {
+    id: i64,
+    parent_id: Option<i64>,
+    name: String,
+    file: Option<String>,
+    line: Option<i64>,
+    fields_json: String,
+    ts_start_ns: Option<i64>,
+    ts_end_ns: Option<i64>,
+}
+
+fn load_spans(conn: &Connection) -> rusqlite::Result<HashMap<i64, SpanRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, parent_id, name, file, line, fields_json, ts_start_ns, ts_end_ns FROM spans",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(SpanRow {
+                id: r.get(0)?,
+                parent_id: r.get(1)?,
+                name: r.get(2)?,
+                file: r.get(3)?,
+                line: r.get(4)?,
+                fields_json: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                ts_start_ns: r.get(6)?,
+                ts_end_ns: r.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.into_iter().map(|s| (s.id, s)).collect())
+}
+
 fn fmt_ts(ns: i64) -> String {
     let s = ns / 1_000_000_000;
     let n = ns % 1_000_000_000;
@@ -47,24 +80,108 @@ fn fmt_ts(ns: i64) -> String {
     dt.format("%Y-%m-%d %H:%M:%S%.3fZ").to_string()
 }
 
+/// The working directory used to resolve crate-relative source paths (e.g.
+/// `src/main.rs`) to absolute ones the editor can open.
+fn cwd_string() -> String {
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Resolve an event's `file` (usually crate-relative) to an absolute path.
+fn abs_path(cwd: &str, file: &str) -> String {
+    let p = std::path::Path::new(file);
+    if p.is_absolute() || cwd.is_empty() {
+        file.to_string()
+    } else {
+        std::path::Path::new(cwd).join(file).to_string_lossy().into_owned()
+    }
+}
+
+/// What a stack frame (from the most recent `stackTrace`) points at, so a later
+/// `scopes` request can surface the right entity's variables.
+#[derive(Debug, Clone, Copy)]
+enum FrameRef {
+    Event,       // the log event itself (top frame)
+    Span(i64),   // an enclosing span row id
+}
+
+/// Build a DAP `StackFrame` value. `path` should already be absolute; a missing
+/// or empty path yields a null `source` so the editor doesn't try to open it.
+fn frame_json(id: i64, name: &str, path: Option<&str>, line: i64) -> Value {
+    let source = match path {
+        Some(p) if !p.is_empty() => {
+            let base = std::path::Path::new(p)
+                .file_name()
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string());
+            json!({"name": base, "path": p})
+        }
+        _ => Value::Null,
+    };
+    json!({"id": id, "name": name, "line": line, "column": 1, "source": source})
+}
+
+fn scope_json(name: &str, var_ref: i64) -> Value {
+    json!({"name": name, "variablesReference": var_ref, "expensive": false})
+}
+
+/// Flatten a `fields_json` object into (name, value) pairs for a variables scope.
+fn json_fields(fields_json: &str) -> Vec<(String, String)> {
+    serde_json::from_str::<Value>(fields_json)
+        .ok()
+        .and_then(|v| {
+            v.as_object()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.to_string())).collect())
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Default)]
 struct State {
     events: Vec<EventRow>,
+    spans: HashMap<i64, SpanRow>,
     idx: usize,
-    breakpoints: HashMap<String, HashSet<i64>>, // file -> set(lines)
+    cwd: String,                                 // workspace root for path resolution
+    breakpoints: HashMap<String, HashSet<i64>>,  // file (as sent by client) -> set(lines)
     var_refs: BTreeMap<i64, Vec<(String, String)>>, // vars reference id -> list of (name,value)
     next_var_ref: i64,
+    frames: BTreeMap<i64, FrameRef>,             // frameId -> ref, rebuilt each stackTrace
 }
 
 impl State {
-    fn new(events: Vec<EventRow>) -> Self {
+    fn new(events: Vec<EventRow>, spans: HashMap<i64, SpanRow>, cwd: String) -> Self {
         Self {
             events,
+            spans,
             idx: 0,
+            cwd,
             breakpoints: HashMap::new(),
             var_refs: BTreeMap::new(),
             next_var_ref: 1,
+            frames: BTreeMap::new(),
         }
+    }
+
+    /// Span row ids from the current event's innermost span up to the root.
+    fn span_chain(&self) -> Vec<i64> {
+        let mut chain = Vec::new();
+        let mut cur = self.current().and_then(|ev| ev.span_id);
+        let mut guard = 0;
+        while let Some(id) = cur {
+            match self.spans.get(&id) {
+                Some(sp) => {
+                    chain.push(id);
+                    cur = sp.parent_id;
+                }
+                None => break,
+            }
+            guard += 1;
+            if guard > 256 {
+                break; // defend against a cyclic parent_id
+            }
+        }
+        chain
     }
 
     fn current(&self) -> Option<&EventRow> {
@@ -74,11 +191,20 @@ impl State {
     fn at_breakpoint(&self) -> bool {
         if let Some(ev) = self.current() {
             if let (Some(f), Some(l)) = (&ev.file, ev.line) {
-                return self
+                // The editor sends breakpoints with absolute source paths, while
+                // events store crate-relative ones. Match on both forms.
+                let abs = abs_path(&self.cwd, f);
+                let hit = self
                     .breakpoints
-                    .get(f)
+                    .get(&abs)
                     .map(|set| set.contains(&l))
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || self
+                        .breakpoints
+                        .get(f)
+                        .map(|set| set.contains(&l))
+                        .unwrap_or(false);
+                return hit;
             }
         }
         false
@@ -150,41 +276,80 @@ impl State {
 struct Request {
     seq: i64,
     #[serde(rename = "type")]
-    r#type: String,
+    _type: String,
     command: String,
     #[serde(default)]
     arguments: Value,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Response<'a> {
-    seq: i64,
-    #[serde(rename = "type")]
-    r#type: &'a str,
-    request_seq: i64,
-    success: bool,
-    command: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<Value>,
+/// All outgoing DAP messages are built here, in ONE place, so field names and
+/// casing cannot drift per call site. (A stray `rename_all = "camelCase"` once
+/// turned `request_seq` into `requestSeq`, which the client can't match to its
+/// request, so `launch` was never sent and every VS Code session hung.) Each
+/// message also gets a unique, monotonically increasing `seq`. The
+/// `tests/dap_protocol.rs` integration test validates everything this emits
+/// against the official DAP JSON schema.
+mod proto {
+    use serde_json::{Value, json};
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    static SEQ: AtomicI64 = AtomicI64::new(1);
+
+    fn next_seq() -> i64 {
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A DAP `response` envelope. Note the snake_case `request_seq`, per spec.
+    pub fn response(
+        request_seq: i64,
+        command: &str,
+        success: bool,
+        message: Option<&str>,
+        body: Option<Value>,
+    ) -> Value {
+        let mut m = json!({
+            "seq": next_seq(),
+            "type": "response",
+            "request_seq": request_seq,
+            "success": success,
+            "command": command,
+        });
+        if let Some(msg) = message {
+            m["message"] = json!(msg);
+        }
+        if let Some(b) = body {
+            m["body"] = b;
+        }
+        m
+    }
+
+    /// A DAP `event` envelope.
+    pub fn event(name: &str, body: Value) -> Value {
+        json!({ "seq": next_seq(), "type": "event", "event": name, "body": body })
+    }
+
+    /// Frame and write one protocol message to the DAP stream (stdout).
+    pub fn write<W: Write>(out: &mut W, msg: &Value) -> io::Result<()> {
+        let s = msg.to_string();
+        write!(out, "Content-Length: {}\r\n\r\n{}", s.len(), s)?;
+        out.flush()
+    }
 }
 
-fn write_msg<W: Write>(out: &mut W, v: &Value) -> io::Result<()> {
-    let s = v.to_string();
-    write!(out, "Content-Length: {}\r\n\r\n{}", s.len(), s)?;
-    out.flush()
+fn send_response<W: Write>(
+    out: &mut W,
+    request_seq: i64,
+    command: &str,
+    success: bool,
+    message: Option<&str>,
+    body: Option<Value>,
+) -> io::Result<()> {
+    proto::write(out, &proto::response(request_seq, command, success, message, body))
 }
 
 fn send_event<W: Write>(out: &mut W, event: &str, body: Value) -> io::Result<()> {
-    let v = json!({
-        "type": "event",
-        "seq": 0,
-        "event": event,
-        "body": body
-    });
-    write_msg(out, &v)
+    proto::write(out, &proto::event(event, body))
 }
 
 fn send_stopped<W: Write>(out: &mut W, reason: &str) -> io::Result<()> {
@@ -210,22 +375,20 @@ fn log_stderr(msg: &str) {
     }
 }
 
-fn log_output<W: Write>(out: &mut W, enabled: bool, msg: &str) {
+fn log_output<W: Write>(_out: &mut W, _enabled: bool, msg: &str) {
+    // Adapter diagnostics go to stderr and the optional log file ONLY. They must
+    // never be written to stdout as DAP `output` events: stdout is the protocol
+    // channel, and emitting an event there — especially before the `initialize`
+    // response — desyncs strict clients like VS Code (it then never sends
+    // `launch`, and the session hangs). Program output would be a real `output`
+    // event; internal logging is not program output.
     log_stderr(msg);
-    if enabled {
-        let _ = send_event(
-            out,
-            "output",
-            json!({"category":"console","output": format!("[trace_dap] {msg}\n")}),
-        );
-    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut state: Option<State> = None;
-    let mut config_done: bool = false;
     let mut stopped_once: bool = false;
     let log_enabled = std::env::var("TRACE_DAP_LOG").is_ok();
     if let Ok(path) = std::env::var("TRACE_DAP_LOG_FILE") {
@@ -241,7 +404,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     loop {
         // Read Content-Length header
-        let mut header = String::new();
         let mut buf = [0u8; 1];
         // Read until \r\n\r\n
         let mut header_bytes: Vec<u8> = Vec::new();
@@ -256,7 +418,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             log_output(&mut stdout, log_enabled, "stdin eof");
             break;
         }
-        header = String::from_utf8_lossy(&header_bytes).to_string();
+        let header = String::from_utf8_lossy(&header_bytes).to_string();
         let mut content_length: usize = 0;
         for line in header.split("\r\n") {
             if let Some(rest) = line.strip_prefix("Content-Length: ") {
@@ -296,16 +458,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     "supportsInspectVariablesRequest": true,
                     "supportTerminateDebuggee": false,
                 });
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: true,
-                    command: "initialize",
-                    message: None,
-					body: Some(capabilities),
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                send_response(&mut stdout, req.seq, "initialize", true, None, Some(capabilities))?;
                 log_output(&mut stdout, log_enabled, "initialize: capabilities sent");
                 // Per DAP, server should emit 'initialized' now so client can configure
                 send_event(&mut stdout, "initialized", json!({}))?;
@@ -315,37 +468,73 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .arguments
                     .get("dbPath")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("trace.db");
-                let conn = Connection::open(db_path)?;
-                let events = load_events(&conn)?;
-                state = Some(State::new(events));
-                let count = state.as_ref().map(|s| s.events.len()).unwrap_or(0);
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: true,
-                    command: "launch",
-                    message: None,
-                    body: None,
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
-                log_output(
-                    &mut stdout,
-                    log_enabled,
-                    &format!("launched dbPath={} events={}", db_path, count),
-                );
-                // Signal client to configure breakpoints now
-                send_event(&mut stdout, "initialized", json!({}))?;
+                    .unwrap_or("trace.db")
+                    .to_string();
+                // Prefer an explicit cwd from the client so crate-relative source
+                // paths resolve; fall back to the adapter's own working directory.
+                let cwd = req
+                    .arguments
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(cwd_string);
+
+                let loaded = Connection::open(&db_path).and_then(|conn| {
+                    let events = load_events(&conn)?;
+                    let spans = load_spans(&conn)?;
+                    Ok((events, spans))
+                });
+                match loaded {
+                    Ok((events, spans)) => {
+                        let count = events.len();
+                        state = Some(State::new(events, spans, cwd));
+                        send_response(&mut stdout, req.seq, "launch", true, None, None)?;
+                        log_output(
+                            &mut stdout,
+                            log_enabled,
+                            &format!("launched dbPath={} events={}", db_path, count),
+                        );
+                        if let Ok(conn) = Connection::open(&db_path) {
+                            let ver = trace_debugger::read_meta(&conn, "schema_version")
+                                .and_then(|v| v.parse::<i64>().ok());
+                            match ver {
+                                Some(v) if v == trace_debugger::SCHEMA_VERSION => {}
+                                Some(v) => log_output(
+                                    &mut stdout,
+                                    log_enabled,
+                                    &format!(
+                                        "warning: schema v{v} != supported v{}",
+                                        trace_debugger::SCHEMA_VERSION
+                                    ),
+                                ),
+                                None => log_output(
+                                    &mut stdout,
+                                    log_enabled,
+                                    "warning: no schema metadata (legacy trace); reading best-effort",
+                                ),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        send_response(&mut stdout, req.seq, "launch", false, Some("failed to open trace database"), None)?;
+                        log_output(
+                            &mut stdout,
+                            log_enabled,
+                            &format!("launch failed dbPath={} err={e:?}", db_path),
+                        );
+                    }
+                }
+                // Note: `initialized` was already emitted after `initialize`; do not
+                // send it again here (that made some clients re-run configuration).
             }
             "configurationDone" => {
-                config_done = true;
                 // If launch didn't arrive (some clients send it later), try to initialize from env
                 if state.is_none() {
                     if let Ok(db_path) = std::env::var("TRACE_DB_PATH") {
                         let conn = Connection::open(&db_path)?;
                         let events = load_events(&conn)?;
-                        state = Some(State::new(events));
+                        let spans = load_spans(&conn)?;
+                        state = Some(State::new(events, spans, cwd_string()));
                         log_output(
                             &mut stdout,
                             log_enabled,
@@ -360,101 +549,128 @@ fn main() -> Result<(), Box<dyn Error>> {
                     send_stopped(&mut stdout, "entry")?;
                     stopped_once = true;
                 }
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: true,
-                    command: "configurationDone",
-                    message: None,
-                    body: None,
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                send_response(&mut stdout, req.seq, "configurationDone", true, None, None)?;
             }
             "threads" => {
                 log_output(&mut stdout, log_enabled, "threads");
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: true,
-                    command: "threads",
-                    message: None,
-                    body: Some(json!({"threads": [{"id":1, "name":"trace"}]})),
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                send_response(&mut stdout, req.seq, "threads", true, None, Some(json!({"threads": [{"id":1, "name":"trace"}]})))?;
             }
             "stackTrace" => {
                 log_output(&mut stdout, log_enabled, "stackTrace");
-                let st = state.as_ref().and_then(|s| s.current());
-                let (name, file, line) = if let Some(ev) = st {
-                    (
-                        format!("[{}] {}", ev.level, ev.message),
-                        ev.file.clone().unwrap_or_default(),
-                        ev.line.unwrap_or(1),
-                    )
+                // The client always issues stackTrace first after a stop, so this is
+                // where we (re)build the frame map and reset the per-stop var refs.
+                let frames: Vec<Value> = if let Some(s) = state.as_mut() {
+                    s.frames.clear();
+                    s.var_refs.clear();
+                    s.next_var_ref = 1;
+                    match s.current().cloned() {
+                        Some(ev) => {
+                            let chain = s.span_chain();
+                            let mut out = Vec::with_capacity(chain.len() + 1);
+                            // Top frame: the log event, at its own file:line.
+                            let ev_path = ev
+                                .file
+                                .as_deref()
+                                .filter(|f| !f.is_empty())
+                                .map(|f| abs_path(&s.cwd, f));
+                            s.frames.insert(1000, FrameRef::Event);
+                            out.push(frame_json(
+                                1000,
+                                &format!("[{}] {}", ev.level, ev.message),
+                                ev_path.as_deref(),
+                                ev.line.unwrap_or(1),
+                            ));
+                            // Enclosing spans, innermost -> root.
+                            for (i, span_id) in chain.iter().enumerate() {
+                                let sp = s.spans[span_id].clone();
+                                let fid = 1001 + i as i64;
+                                let sp_path = sp
+                                    .file
+                                    .as_deref()
+                                    .filter(|f| !f.is_empty())
+                                    .map(|f| abs_path(&s.cwd, f));
+                                s.frames.insert(fid, FrameRef::Span(*span_id));
+                                out.push(frame_json(
+                                    fid,
+                                    &sp.name,
+                                    sp_path.as_deref(),
+                                    sp.line.unwrap_or(1),
+                                ));
+                            }
+                            out
+                        }
+                        None => {
+                            s.frames.insert(1000, FrameRef::Event);
+                            vec![frame_json(1000, "end", None, 1)]
+                        }
+                    }
                 } else {
-                    ("end".to_string(), String::new(), 1)
+                    vec![frame_json(1000, "end", None, 1)]
                 };
-                let frames = json!([{
-                    "id": 1000, "name": name,
-                    "line": line, "column": 1,
-                    "source": {"name": file, "path": file},
-                }]);
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: true,
-                    command: "stackTrace",
-                    message: None,
-                    body: Some(json!({"stackFrames": frames, "totalFrames": 1})),
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                let total = frames.len();
+                send_response(&mut stdout, req.seq, "stackTrace", true, None, Some(json!({"stackFrames": frames, "totalFrames": total})))?;
             }
             "scopes" => {
                 log_output(&mut stdout, log_enabled, "scopes");
+                let frame_id = req
+                    .arguments
+                    .get("frameId")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(1000);
                 let mut scopes = vec![];
-                if let Some(st) = state.as_mut().and_then(|s| s.current().cloned()) {
-                    let mut ev_vars = vec![
-                        ("id".to_string(), st.id.to_string()),
-                        ("level".to_string(), st.level),
-                        ("timestamp".to_string(), fmt_ts(st.ts_ns)),
-                        (
-                            "span_id".to_string(),
-                            st.span_id.map(|v| v.to_string()).unwrap_or_default(),
-                        ),
-                    ];
-                    let ev_ref = state
-                        .as_mut()
-                        .unwrap()
-                        .alloc_vars(ev_vars.drain(..).map(|(k, v)| (k, v)).collect());
-                    let fields_ref = state.as_mut().unwrap().alloc_vars(
-                        serde_json::from_str::<Value>(&st.fields_json)
-                            .unwrap_or(Value::Null)
-                            .as_object()
-                            .map(|m| {
-                                m.iter()
-                                    .map(|(k, v)| (k.clone(), v.to_string()))
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default(),
-                    );
-                    scopes.push(
-                        json!({"name":"Event","variablesReference": ev_ref, "expensive": false}),
-                    );
-                    scopes.push(json!({"name":"Fields","variablesReference": fields_ref, "expensive": false}));
+                if let Some(s) = state.as_mut() {
+                    let fref = s.frames.get(&frame_id).copied().unwrap_or(FrameRef::Event);
+                    match fref {
+                        FrameRef::Event => {
+                            if let Some(ev) = s.current().cloned() {
+                                let meta: Vec<(String, String)> = vec![
+                                    ("id", ev.id.to_string()),
+                                    ("level", ev.level.clone()),
+                                    ("message", ev.message.clone()),
+                                    ("timestamp", fmt_ts(ev.ts_ns)),
+                                    (
+                                        "span_id",
+                                        ev.span_id.map(|v| v.to_string()).unwrap_or_default(),
+                                    ),
+                                ]
+                                .into_iter()
+                                .map(|(k, v)| (k.to_string(), v))
+                                .collect();
+                                let ev_ref = s.alloc_vars(meta);
+                                let fields_ref = s.alloc_vars(json_fields(&ev.fields_json));
+                                scopes.push(scope_json("Event", ev_ref));
+                                scopes.push(scope_json("Event Fields", fields_ref));
+                            }
+                        }
+                        FrameRef::Span(id) => {
+                            if let Some(sp) = s.spans.get(&id).cloned() {
+                                let dur = match (sp.ts_start_ns, sp.ts_end_ns) {
+                                    (Some(a), Some(b)) => {
+                                        format!("{:.3} ms", (b - a) as f64 / 1e6)
+                                    }
+                                    _ => "n/a".to_string(),
+                                };
+                                let meta: Vec<(String, String)> = vec![
+                                    ("id", sp.id.to_string()),
+                                    ("name", sp.name.clone()),
+                                    (
+                                        "parent_id",
+                                        sp.parent_id.map(|v| v.to_string()).unwrap_or_default(),
+                                    ),
+                                    ("duration", dur),
+                                ]
+                                .into_iter()
+                                .map(|(k, v)| (k.to_string(), v))
+                                .collect();
+                                let sp_ref = s.alloc_vars(meta);
+                                let fields_ref = s.alloc_vars(json_fields(&sp.fields_json));
+                                scopes.push(scope_json("Span", sp_ref));
+                                scopes.push(scope_json("Span Fields", fields_ref));
+                            }
+                        }
+                    }
                 }
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: true,
-                    command: "scopes",
-                    message: None,
-                    body: Some(json!({"scopes": scopes})),
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                send_response(&mut stdout, req.seq, "scopes", true, None, Some(json!({"scopes": scopes})))?;
             }
             "variables" => {
                 log_output(&mut stdout, log_enabled, "variables");
@@ -474,37 +690,21 @@ fn main() -> Result<(), Box<dyn Error>> {
 						json!({"name": name, "value": value, "variablesReference": 0})
 					})
 					.collect();
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: true,
-                    command: "variables",
-                    message: None,
-                    body: Some(json!({"variables": variables})),
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                send_response(&mut stdout, req.seq, "variables", true, None, Some(json!({"variables": variables})))?;
             }
              "setExceptionBreakpoints" => {
                  log_output(&mut stdout, log_enabled, "setExceptionBreakpoints");
-                 let resp = Response {
-                     seq: 0,
-                     r#type: "response",
-                     request_seq: req.seq,
-                     success: true,
-                     command: "setExceptionBreakpoints",
-                     message: None,
-                     body: None,
-                 };
-                 write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                 send_response(&mut stdout, req.seq, "setExceptionBreakpoints", true, None, None)?;
                  // Fallback: some clients may delay 'launch' — try to initialize from env here if not yet initialized
                  if state.is_none() {
                      if let Ok(db_path) = std::env::var("TRACE_DB_PATH") {
                          match Connection::open(&db_path) {
                              Ok(conn) => {
-                                 match load_events(&conn) {
-                                     Ok(events) => {
-                                         state = Some(State::new(events));
+                                 match load_events(&conn).and_then(|events| {
+                                     Ok((events, load_spans(&conn)?))
+                                 }) {
+                                     Ok((events, spans)) => {
+                                         state = Some(State::new(events, spans, cwd_string()));
                                          log_output(
                                              &mut stdout,
                                              log_enabled,
@@ -573,16 +773,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         json!({"verified": true, "line": l})
                     })
                     .collect();
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: true,
-                    command: "setBreakpoints",
-                    message: None,
-                    body: Some(json!({"breakpoints": reply_bps})),
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                send_response(&mut stdout, req.seq, "setBreakpoints", true, None, Some(json!({"breakpoints": reply_bps})))?;
                 log_output(
                     &mut stdout,
                     log_enabled,
@@ -590,20 +781,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 );
             }
             "continue" => {
-                let stop = {
-                    let st = state.as_mut().unwrap();
-                    st.continue_to_next_breakpoint()
-                };
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: true,
-                    command: "continue",
-                    message: None,
-                    body: Some(json!({"allThreadsContinued": true})),
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                let stop = state
+                    .as_mut()
+                    .and_then(|st| st.continue_to_next_breakpoint());
+                send_response(&mut stdout, req.seq, "continue", true, None, Some(json!({"allThreadsContinued": true})))?;
                 log_output(
                     &mut stdout,
                     log_enabled,
@@ -616,17 +797,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             "next" => {
-                let ok = state.as_mut().unwrap().step_next();
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: ok,
-                    command: "next",
-                    message: None,
-                    body: None,
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                let ok = state.as_mut().map(|s| s.step_next()).unwrap_or(false);
+                send_response(&mut stdout, req.seq, "next", ok, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("next ok={}", ok));
                 if ok {
                     send_stopped(&mut stdout, "step")?;
@@ -635,17 +807,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             "stepIn" => {
-                let ok = state.as_mut().unwrap().step_in();
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: ok,
-                    command: "stepIn",
-                    message: None,
-                    body: None,
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                let ok = state.as_mut().map(|s| s.step_in()).unwrap_or(false);
+                send_response(&mut stdout, req.seq, "stepIn", ok, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepIn ok={}", ok));
                 if ok {
                     send_stopped(&mut stdout, "step")?;
@@ -654,17 +817,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             "stepOut" => {
-                let ok = state.as_mut().unwrap().step_out();
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: ok,
-                    command: "stepOut",
-                    message: None,
-                    body: None,
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                let ok = state.as_mut().map(|s| s.step_out()).unwrap_or(false);
+                send_response(&mut stdout, req.seq, "stepOut", ok, None, None)?;
                 log_output(&mut stdout, log_enabled, &format!("stepOut ok={}", ok));
                 if ok {
                     send_stopped(&mut stdout, "step")?;
@@ -673,30 +827,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             "disconnect" | "terminate" => {
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: true,
-                    command: &req.command,
-                    message: None,
-                    body: None,
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                send_response(&mut stdout, req.seq, &req.command, true, None, None)?;
                 log_output(&mut stdout, log_enabled, "disconnect/terminate");
                 break;
             }
             _ => {
-                let resp = Response {
-                    seq: 0,
-                    r#type: "response",
-                    request_seq: req.seq,
-                    success: false,
-                    command: &req.command,
-                    message: Some("unsupported"),
-                    body: None,
-                };
-                write_msg(&mut stdout, &serde_json::to_value(resp)?)?;
+                send_response(&mut stdout, req.seq, &req.command, false, Some("unsupported"), None)?;
                 log_output(
                     &mut stdout,
                     log_enabled,

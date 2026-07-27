@@ -1,17 +1,20 @@
 use axum::{
+    Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
-    routing::{get},
-    Json, Router,
+    response::IntoResponse,
+    routing::get,
 };
 use clap::Parser;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
-use tower_http::{cors::{Any, CorsLayer}, services::ServeDir, trace::TraceLayer};
-use tower::make::Shared;
+use tower_http::{
+    cors::{Any, CorsLayer},
+    services::ServeDir,
+    trace::TraceLayer,
+};
 
 #[derive(Parser, Debug)]
 #[command(version, about = "Trace Debugger HTTP API")]
@@ -30,6 +33,7 @@ struct Args {
 #[derive(Clone)]
 struct AppState {
     db_path: Arc<String>,
+    fts_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,13 +82,112 @@ fn open_conn(state: &AppState) -> rusqlite::Result<Connection> {
     Connection::open(state.db_path.as_str())
 }
 
-fn build_like_filter(term: &str) -> String {
-    // naive escaping for single quotes in LIKE pattern
-    let esc = term.replace('\'', "''");
-    format!(
-        "WHERE (message LIKE '%{q}%' OR fields_json LIKE '%{q}%' OR level LIKE '%{q}%' OR file LIKE '%{q}%')",
-        q = esc
-    )
+/// Warn (non-fatal) if the database was written with a different schema version,
+/// or predates schema versioning entirely.
+fn check_schema(db_path: &str) {
+    let conn = match Connection::open(db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("warning: could not open db for schema check: {e}");
+            return;
+        }
+    };
+    match trace_debugger::read_meta(&conn, "schema_version").and_then(|v| v.parse::<i64>().ok()) {
+        Some(v) if v == trace_debugger::SCHEMA_VERSION => {}
+        Some(v) => eprintln!(
+            "warning: trace db schema v{v} != supported v{} — some data may not display correctly",
+            trace_debugger::SCHEMA_VERSION
+        ),
+        None => eprintln!(
+            "warning: trace db has no schema metadata (legacy/pre-v{}); reading best-effort",
+            trace_debugger::SCHEMA_VERSION
+        ),
+    }
+}
+
+fn map_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
+    Ok(EventRow {
+        id: r.get(0)?,
+        ts_ns: r.get(1)?,
+        level: r.get(2)?,
+        file: r.get(3)?,
+        line: r.get(4)?,
+        message: r.get(5)?,
+        fields_json: r.get(6)?,
+        span_id: r.get(7)?,
+    })
+}
+
+fn build_fts_match_query(term: &str) -> Option<String> {
+    let tokens = term
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| t.len() >= 2)
+        .take(8)
+        .map(|t| format!("{t}*"))
+        .collect::<Vec<_>>();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
+fn ensure_search_index(db_path: &str) -> bool {
+    let conn = match Connection::open(db_path) {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!("search index disabled (open db failed): {e}");
+            return false;
+        }
+    };
+
+    if let Err(e) = conn.execute_batch(
+        r#"
+        CREATE VIRTUAL TABLE IF NOT EXISTS events_fts
+        USING fts5(
+          message,
+          fields_json,
+          level,
+          file,
+          content='events',
+          content_rowid='id'
+        );
+        CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+          INSERT INTO events_fts(rowid, message, fields_json, level, file)
+          VALUES (new.id, new.message, new.fields_json, new.level, new.file);
+        END;
+        CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
+          INSERT INTO events_fts(events_fts, rowid, message, fields_json, level, file)
+          VALUES ('delete', old.id, old.message, old.fields_json, old.level, old.file);
+        END;
+        CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE ON events BEGIN
+          INSERT INTO events_fts(events_fts, rowid, message, fields_json, level, file)
+          VALUES ('delete', old.id, old.message, old.fields_json, old.level, old.file);
+          INSERT INTO events_fts(rowid, message, fields_json, level, file)
+          VALUES (new.id, new.message, new.fields_json, new.level, new.file);
+        END;
+        "#,
+    ) {
+        eprintln!("search index disabled (fts setup failed): {e}");
+        return false;
+    }
+
+    let in_sync = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM events_fts) = (SELECT COUNT(*) FROM events)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        == 1;
+    if !in_sync {
+        if let Err(e) = conn.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')", []) {
+            eprintln!("search index disabled (fts rebuild failed): {e}");
+            return false;
+        }
+    }
+
+    true
 }
 
 async fn health() -> impl IntoResponse {
@@ -96,34 +199,78 @@ async fn list_events(
     Query(q): Query<EventsQuery>,
 ) -> Result<Json<EventsResponse>, (StatusCode, String)> {
     let conn = open_conn(&state).map_err(intern_err)?;
-    let mut sql = String::from(
-        "SELECT id, ts_ns, level, file, line, message, fields_json, span_id FROM events",
-    );
-    if let Some(term) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
-        sql.push(' ');
-        sql.push_str(&build_like_filter(term));
-    }
-    sql.push_str(" ORDER BY ts_ns");
     let limit = q.limit.unwrap_or(200).min(2000);
     let offset = q.offset.unwrap_or(0);
-    sql.push_str(&format!(" LIMIT {} OFFSET {}", limit, offset));
-    let mut stmt = conn.prepare(&sql).map_err(intern_err)?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok(EventRow {
-                id: r.get(0)?,
-                ts_ns: r.get(1)?,
-                level: r.get(2)?,
-                file: r.get(3)?,
-                line: r.get(4)?,
-                message: r.get(5)?,
-                fields_json: r.get(6)?,
-                span_id: r.get(7)?,
-            })
-        })
-        .map_err(intern_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(intern_err)?;
+    let limit_i64 = limit as i64;
+    let offset_i64 = offset as i64;
+
+    let rows = if let Some(term) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if state.fts_enabled {
+            if let Some(fts_query) = build_fts_match_query(term) {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT e.id, e.ts_ns, e.level, e.file, e.line, e.message, e.fields_json, e.span_id
+                         FROM events e
+                         JOIN events_fts ON events_fts.rowid = e.id
+                         WHERE events_fts MATCH ?1
+                         ORDER BY e.ts_ns
+                         LIMIT ?2 OFFSET ?3",
+                    )
+                    .map_err(intern_err)?;
+                stmt.query_map(params![fts_query, limit_i64, offset_i64], map_event_row)
+                    .map_err(intern_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(intern_err)?
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, ts_ns, level, file, line, message, fields_json, span_id
+                         FROM events
+                         WHERE (message LIKE '%' || ?1 || '%'
+                                OR fields_json LIKE '%' || ?1 || '%'
+                                OR level LIKE '%' || ?1 || '%'
+                                OR file LIKE '%' || ?1 || '%')
+                         ORDER BY ts_ns
+                         LIMIT ?2 OFFSET ?3",
+                    )
+                    .map_err(intern_err)?;
+                stmt.query_map(params![term, limit_i64, offset_i64], map_event_row)
+                    .map_err(intern_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(intern_err)?
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, ts_ns, level, file, line, message, fields_json, span_id
+                     FROM events
+                     WHERE (message LIKE '%' || ?1 || '%'
+                            OR fields_json LIKE '%' || ?1 || '%'
+                            OR level LIKE '%' || ?1 || '%'
+                            OR file LIKE '%' || ?1 || '%')
+                     ORDER BY ts_ns
+                     LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(intern_err)?;
+            stmt.query_map(params![term, limit_i64, offset_i64], map_event_row)
+                .map_err(intern_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(intern_err)?
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ts_ns, level, file, line, message, fields_json, span_id
+                 FROM events
+                 ORDER BY ts_ns
+                 LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(intern_err)?;
+        stmt.query_map(params![limit_i64, offset_i64], map_event_row)
+            .map_err(intern_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(intern_err)?
+    };
     Ok(Json(EventsResponse { items: rows }))
 }
 
@@ -160,7 +307,9 @@ async fn get_event(
     Ok(Json(row))
 }
 
-async fn list_files(State(state): State<AppState>) -> Result<Json<FilesResponse>, (StatusCode, String)> {
+async fn list_files(
+    State(state): State<AppState>,
+) -> Result<Json<FilesResponse>, (StatusCode, String)> {
     let conn = open_conn(&state).map_err(intern_err)?;
     let mut stmt = conn
         .prepare("SELECT DISTINCT file FROM events WHERE file IS NOT NULL ORDER BY file")
@@ -171,32 +320,6 @@ async fn list_files(State(state): State<AppState>) -> Result<Json<FilesResponse>
         .collect::<Result<Vec<_>, _>>()
         .map_err(intern_err)?;
     Ok(Json(FilesResponse { files: rows }))
-}
-
-async fn list_events_all(
-    State(state): State<AppState>,
-) -> Result<Json<EventsResponse>, (StatusCode, String)> {
-    let conn = open_conn(&state).map_err(intern_err)?;
-    let mut stmt = conn
-        .prepare("SELECT id, ts_ns, level, file, line, message, fields_json, span_id FROM events ORDER BY ts_ns")
-        .map_err(intern_err)?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok(EventRow {
-                id: r.get(0)?,
-                ts_ns: r.get(1)?,
-                level: r.get(2)?,
-                file: r.get(3)?,
-                line: r.get(4)?,
-                message: r.get(5)?,
-                fields_json: r.get(6)?,
-                span_id: r.get(7)?,
-            })
-        })
-        .map_err(intern_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(intern_err)?;
-    Ok(Json(EventsResponse { items: rows }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,31 +333,36 @@ async fn get_source(
     let content = std::fs::read_to_string(&q.path)
         .map_err(|e| (StatusCode::NOT_FOUND, format!("read source error: {e}")))?;
     let lines = content.lines().map(|s| s.to_string()).collect::<Vec<_>>();
-    Ok(Json(SourceResponse { path: q.path, lines }))
+    Ok(Json(SourceResponse {
+        path: q.path,
+        lines,
+    }))
 }
 
 fn intern_err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"))
 }
 
-async fn get_db(State(state): State<AppState>) -> Result<Response, (StatusCode, String)> {
-    let bytes = std::fs::read(state.db_path.as_str())
-        .map_err(|e| (StatusCode::NOT_FOUND, format!("read db error: {e}")))?;
-    let mut resp = Response::new(bytes.into());
-    resp.headers_mut().insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/octet-stream"),
-    );
-    Ok(resp)
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = Args::parse();
-    if let Ok(v) = std::env::var("TRACE_DB_PATH") { args.db_path = v; }
-    if let Ok(v) = std::env::var("TRACE_HTTP_PORT") { if let Ok(p) = v.parse::<u16>() { args.port = p; } }
-    if let Ok(v) = std::env::var("TRACE_STATIC_DIR") { args.static_dir = Some(PathBuf::from(v)); }
-    let state = AppState { db_path: Arc::new(args.db_path.clone()) };
+    if let Ok(v) = std::env::var("TRACE_DB_PATH") {
+        args.db_path = v;
+    }
+    if let Ok(v) = std::env::var("TRACE_HTTP_PORT") {
+        if let Ok(p) = v.parse::<u16>() {
+            args.port = p;
+        }
+    }
+    if let Ok(v) = std::env::var("TRACE_STATIC_DIR") {
+        args.static_dir = Some(PathBuf::from(v));
+    }
+    check_schema(&args.db_path);
+    let fts_enabled = ensure_search_index(&args.db_path);
+    let state = AppState {
+        db_path: Arc::new(args.db_path.clone()),
+        fts_enabled,
+    };
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -244,20 +372,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api = Router::new()
         .route("/health", get(health))
         .route("/events", get(list_events))
-        .route("/events_all", get(list_events_all))
         .route("/event/:id", get(get_event))
         .route("/files", get(list_files))
         .route("/source", get(get_source))
-        .route("/db", get(get_db))
         .with_state(state.clone());
 
     let mut app = Router::new()
         .nest("/api", api)
         .layer(TraceLayer::new_for_http())
         .layer(cors);
-
-    // Expose DB at root as well to simplify dev/prod fetching
-    app = app.route("/db", get(get_db));
 
     // Static serving if provided (for production)
     if let Some(dir) = args.static_dir.clone() {
@@ -266,9 +389,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let addr = SocketAddr::from(([127, 0, 0, 1], args.port));
-    println!("Trace server listening on http://{addr} with db={}", args.db_path);
+    println!(
+        "Trace server listening on http://{addr} with db={} (search={})",
+        args.db_path,
+        if fts_enabled { "fts5" } else { "like" }
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, Shared::new(app)).await?;
+    axum::serve(listener, app).await?;
     Ok(())
 }
-

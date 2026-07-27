@@ -14,11 +14,14 @@ parking_lot = "0.12"
 crossbeam-channel = "0.5"
 thiserror = "1"
 chrono = { version = "0.4", features = ["clock"] }
-ratatui = "0.28"
-crossterm = "0.27"
 axum = { version = "0.7", features = ["macros", "json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tower-http = { version = "0.5", features = ["cors", "fs", "trace"] }
 hyper = { version = "1", features = ["server"] }
 clap = { version = "4", features = ["derive"] }
 tower = "0.5"
+
+[dev-dependencies]
+# default-features off: our schema is fully local, so we don't need the
+# resolve-http/resolve-file machinery (which pulls in reqwest/rustls).
+jsonschema = { version = "0.48.2", default-features = false }
