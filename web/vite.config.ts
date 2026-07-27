@@ -7,11 +7,6 @@ export default defineConfig({
       '/api': {
         target: 'http://localhost:3000',
         changeOrigin: true
-      },
-      // allow fetching the DB via /api/db in dev
-      '/db': {
-        target: 'http://localhost:3000',
-        changeOrigin: true
       }
     }
   },

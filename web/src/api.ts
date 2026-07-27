@@ -9,8 +9,9 @@ export type EventRow = {
   span_id?: number | null;
 };
 
-export type EventDetail = {
-  row: EventRow;
+// GET /api/event/:id flattens the row fields to the top level and adds a
+// parsed `fields` object (server serializes EventRow with #[serde(flatten)]).
+export type EventDetail = EventRow & {
   fields: Record<string, unknown> | null;
 };
 
@@ -28,12 +29,6 @@ export async function fetchEvent(id: number) {
   const res = await fetch(`/api/event/${id}`);
   if (!res.ok) throw new Error(`event error: ${res.status}`);
   return (await res.json()) as EventDetail;
-}
-
-export async function fetchAllEvents() {
-  const res = await fetch(`/api/events_all`);
-  if (!res.ok) throw new Error(`events_all error: ${res.status}`);
-  return (await res.json()) as { items: EventRow[] };
 }
 
 export async function fetchFiles() {
