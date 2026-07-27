@@ -212,8 +212,9 @@ SDKs can feed the same tools. Example — a Python trace, debuggable by the same
 
 ```bash
 cargo run --bin collector -- --db py.db --socket /tmp/trace.sock &
-TRACE_COLLECTOR_SOCK=/tmp/trace.sock python3 collectors/python/demo.py   # or:
-TRACE_COLLECTOR_SOCK=/tmp/trace.sock node   collectors/node/demo.js
+TRACE_COLLECTOR_SOCK=/tmp/trace.sock python3 collectors/python/demo.py       # or:
+TRACE_COLLECTOR_SOCK=/tmp/trace.sock node    collectors/node/demo.js          # or:
+cd collectors/go && TRACE_COLLECTOR_SOCK=/tmp/trace.sock go run ./demo
 # then open the trace in the debugger or web UI
 ```
 
